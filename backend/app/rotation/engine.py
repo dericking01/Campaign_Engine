@@ -117,7 +117,7 @@ def zone_breakdown(db: Session, *, base_id: int, base_version_id: int, zone: str
     DND > ALREADY_SUBSCRIBED > COOLDOWN > ROTATION_CONSUMED; 'available' =
     none matched. Sums to base_members."""
     row = db.execute(
-        text(f"""
+        text("""
             SELECT count(*) AS base_members,
                    count(*) FILTER (WHERE c = 1) AS dnd,
                    count(*) FILTER (WHERE c = 2) AS already_subscribed,
@@ -125,9 +125,26 @@ def zone_breakdown(db: Session, *, base_id: int, base_version_id: int, zone: str
                    count(*) FILTER (WHERE c = 4) AS rotation_consumed,
                    count(*) FILTER (WHERE c = 0) AS available
             FROM (
-                SELECT CASE WHEN {_DND} THEN 1 WHEN {_SUB} THEN 2 WHEN {_COOL} THEN 3 WHEN {_CONSUMED} THEN 4
-                            ELSE 0 END AS c
+                -- Same rules as the selection predicates (_DND/_SUB/_COOL/_CONSUMED),
+                -- written as hash anti-joins: one pass over the zone with a hash
+                -- probe per member instead of up to four correlated index probes
+                -- (minutes on a 4M-member zone -> seconds).
+                SELECT CASE WHEN dnd.m IS NOT NULL THEN 1 WHEN sub.m IS NOT NULL THEN 2
+                            WHEN cd.m IS NOT NULL THEN 3 WHEN rm.m IS NOT NULL THEN 4 ELSE 0 END AS c
                 FROM campaign.base_members bm
+                LEFT JOIN (SELECT DISTINCT customer_msisdn AS m FROM campaign.dnd_records
+                           WHERE is_active) dnd ON dnd.m = bm.customer_msisdn
+                LEFT JOIN (SELECT DISTINCT customer_msisdn AS m FROM campaign.customer_subscription_state
+                           WHERE is_subscribed AND product_code = ANY(CAST(:excluded AS text[]))) sub
+                       ON sub.m = bm.customer_msisdn
+                LEFT JOIN (SELECT customer_msisdn AS m FROM campaign.cooldown_state
+                           WHERE campaign_category = :category AND cooldown_until > now()) cd
+                       ON cd.m = bm.customer_msisdn
+                LEFT JOIN (SELECT customer_msisdn AS m FROM campaign.rotation_members
+                           WHERE base_id = :base_id
+                             AND (state = 'RESERVED'
+                                  OR (zone = :zone AND cycle_number = :cycle AND state <> 'RELEASED'))) rm
+                       ON rm.m = bm.customer_msisdn
                 WHERE bm.base_version_id = :bv AND bm.territory = :zone
             ) x
         """),

@@ -10,7 +10,8 @@ from app.core.db import SessionLocal
 from app.rotation import engine as rotation
 from app.services import campaign_service as cs
 
-from .factory import add_dnd, fresh_projection, make_base, make_campaign, make_run, msisdn, new_base_version
+from .factory import (add_cooldown, add_dnd, add_subscribed, fresh_projection, make_base, make_campaign, make_run,
+                      msisdn, new_base_version)
 
 
 def selected(db, rid):
@@ -156,3 +157,26 @@ def test_reserved_customers_blocked_for_concurrent_runs(db):
     assert sum(len(s) for s in sets) == 50  # 20 + 20 + 10 (zone exhausted; no rollover while all reserved)
     assert not (sets[0] & sets[1]) and not (sets[0] & sets[2]) and not (sets[1] & sets[2])
     assert db.execute(text("SELECT count(*) FROM campaign.rotation_members WHERE state = 'RESERVED'")).scalar() == 50
+
+
+def test_breakdown_precedence_is_exact_with_overlaps(db):
+    """Overlapping exclusions are counted once, under the first matching
+    rule DND > SUBSCRIBED > COOLDOWN > CONSUMED; 'available' equals what
+    selection can actually pick."""
+    from app.rotation.engine import zone_breakdown
+
+    fresh_projection(db)
+    z = [msisdn(500 + i) for i in range(12)]
+    base_id, bv = make_base(db, {"ZB": z})
+    add_dnd(db, z[0:3])                      # 0,1,2 DND
+    add_subscribed(db, z[2:5])               # 2 overlaps DND; 3,4 subscribed
+    add_cooldown(db, z[4:7])                 # 4 overlaps subscribed; 5,6 cooldown
+    db.execute(text("""INSERT INTO campaign.rotation_members (base_id, customer_msisdn, zone, cycle_number, state)
+                       SELECT :b, m, 'ZB', 1, s FROM unnest(CAST(:ms AS text[]), CAST(:st AS text[])) AS t(m, s)"""),
+               {"b": base_id, "ms": [z[6], z[7], z[8], z[9]], "st": ["CONTACTED", "CONTACTED", "RELEASED", "FAILED"]})
+    db.commit()
+    got = zone_breakdown(db, base_id=base_id, base_version_id=bv, zone="ZB", cycle=1,
+                         excluded=["AFYACALL_SUBSCRIBER"], category="GENERAL")
+    # 6 overlaps cooldown; 7,9 consumed; 8 released = available; 10,11 available
+    assert got == {"base_members": 12, "dnd": 3, "already_subscribed": 2, "cooldown": 2,
+                   "rotation_consumed": 2, "available": 3}
