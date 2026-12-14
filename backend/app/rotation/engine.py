@@ -1,59 +1,173 @@
-"""The rotation engine: turns a campaign's configured zone quotas into an
-actual, persisted audience for one campaign_run. Replaces the legacy
-extract_msisdns.php pattern (an operator hand-editing a $start/$limit line
-constant each day) with a resumable, crash-safe database transaction per
-zone.
+"""Rotation engine v2 - persistent cycle membership (Phase 2 §7, D-2).
 
-Design note - simplified from the original two-step sketch in
-docs/architecture.md §5 (compute a base-wide eligibility snapshot once,
-then slice it across runs): here eligibility is recomputed directly from
-base_members + DND/subscription/cooldown on every call, scoped to one zone
-at a time. This trades a bit of redundant computation (the anti-join runs
-once per zone instead of once per base) for a much simpler mental model,
-and is still fast in practice - the full-base version of this same
-anti-join was verified live at 18.5s for a 16.9M-row base (see
-docs/decisions.md); one zone's slice of that is proportionally cheaper.
+For each (base, zone) there is a current cycle number (rotation_state).
+A customer is *available* in the current cycle unless their
+rotation_members row says they were consumed in this zone's current cycle
+(RESERVED/CONTACTED/AMBIGUOUS/FAILED) or they are RESERVED by any
+unfinished run. Selection takes the first ``quota`` available, eligible
+customers of the zone in MSISDN order (deterministic, resumable: the same
+inputs always give the same selection, and progress lives in the database,
+not in an offset into a list that shifts when the base changes).
 
-Resumability: each zone's slice is exactly one transaction (rank+slice,
-INSERT into audience_members, advance rotation_state). A crash before
-COMMIT leaves nothing behind - Postgres rolls the whole thing back - so a
-retry naturally resumes from the last *committed* rotation_state.
-last_offset. Idempotency across a full retry of the run is handled one
-level up (app.services.campaign_service): a zone already having rows in
-audience_members for this campaign_run_id is skipped, since a zone's
-insert only ever happens as part of that same atomic transaction as its
-rotation_state advance - there is no possible partial state to clean up.
+* Added customers (new base version) are simply available in the current
+  cycle; removed customers are never selected again; zone moves are
+  handled because the consumed check matches the zone.
+* Temporarily ineligible customers (DND, subscribed, cooldown) are skipped
+  for now but stay available - they are selected later in the same cycle
+  once eligible again, so temporary ineligibility never becomes a
+  permanent skip.
+* Rollover: when the current cycle has no available eligible customer left
+  (and actually consumed someone), the cycle number advances and the rest
+  of the quota is filled from the new cycle (never re-picking anyone this
+  run already holds).
+* Partial/exhausted zones: the run gets what is available; the shortfall
+  is recorded in the audience snapshot's exclusion_breakdown.
+
+Concurrency/correctness: each zone is one transaction holding a Postgres
+transaction-scoped advisory lock per base (released automatically on
+commit, rollback or connection loss - there is no lock that can expire
+mid-generation the way the old Redis lock could). The primary key
+(base_id, customer_msisdn) plus the guarded upsert (never steals a
+RESERVED row) is the final guard even without the lock.
+
+finalize_run() resolves a finished run's reservations from its messages.
 """
 
-from dataclasses import dataclass
+from __future__ import annotations
+
+from dataclasses import dataclass, field
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.logging import get_logger
+from app.services.eligibility_service import DEFAULT_COOLDOWN_CATEGORY
 
 logger = get_logger(component="rotation_engine")
 
+CONSUMING_STATES = ("RESERVED", "CONTACTED", "AMBIGUOUS", "FAILED")
 
-@dataclass(frozen=True, slots=True)
+
+@dataclass
 class ZoneRotationResult:
     zone: str
+    quota: int
     selected: int
-    total_eligible_in_zone: int
-    last_offset: int
     cycle_number: int
-    wrapped: bool
+    rolled_over: bool
+    breakdown: dict = field(default_factory=dict)
+
+    @property
+    def shortfall(self) -> int:
+        return max(0, self.quota - self.selected)
 
 
 def zone_already_processed(db: Session, campaign_run_id: int, zone: str) -> bool:
-    count = db.execute(
+    return bool(
+        db.execute(
+            text("""
+                SELECT EXISTS (SELECT 1 FROM campaign.audience_members
+                               WHERE campaign_run_id = :run_id AND zone = :zone)
+            """),
+            {"run_id": campaign_run_id, "zone": zone},
+        ).scalar()
+    )
+
+
+def _lock_base(db: Session, base_id: int) -> None:
+    db.execute(text("SET LOCAL lock_timeout = '15min'"))
+    db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('campaign.rotation:' || :b, 0))"),
+               {"b": str(base_id)})
+
+
+def _current_cycle(db: Session, base_id: int, zone: str) -> int:
+    db.execute(
         text("""
-            SELECT count(*) FROM campaign.audience_members
-            WHERE campaign_run_id = :run_id AND zone = :zone
+            INSERT INTO campaign.rotation_state (base_id, zone, last_offset, cycle_number, cycle_started_at, algorithm)
+            VALUES (:base_id, :zone, 0, 1, now(), 'membership_v2')
+            ON CONFLICT (base_id, zone) DO NOTHING
         """),
-        {"run_id": campaign_run_id, "zone": zone},
+        {"base_id": base_id, "zone": zone},
+    )
+    return db.execute(
+        text("SELECT cycle_number FROM campaign.rotation_state WHERE base_id = :b AND zone = :z FOR UPDATE"),
+        {"b": base_id, "z": zone},
     ).scalar_one()
-    return count > 0
+
+
+# Eligibility + availability predicate over base_members bm (shared by the
+# breakdown and the selection so they can never disagree).
+_DND = "EXISTS (SELECT 1 FROM campaign.dnd_records d WHERE d.customer_msisdn = bm.customer_msisdn AND d.is_active)"
+_SUB = """EXISTS (SELECT 1 FROM campaign.customer_subscription_state s
+                  WHERE s.customer_msisdn = bm.customer_msisdn AND s.is_subscribed
+                    AND s.product_code = ANY(CAST(:excluded AS text[])))"""
+_COOL = """EXISTS (SELECT 1 FROM campaign.cooldown_state cd
+                   WHERE cd.customer_msisdn = bm.customer_msisdn AND cd.campaign_category = :category
+                     AND cd.cooldown_until > now())"""
+_CONSUMED = """EXISTS (SELECT 1 FROM campaign.rotation_members rm
+                       WHERE rm.base_id = :base_id AND rm.customer_msisdn = bm.customer_msisdn
+                         AND (rm.state = 'RESERVED'
+                              OR (rm.zone = :zone AND rm.cycle_number = :cycle AND rm.state <> 'RELEASED')))"""
+
+
+def zone_breakdown(db: Session, *, base_id: int, base_version_id: int, zone: str, cycle: int,
+                   excluded: list[str], category: str) -> dict:
+    """Non-overlapping counts for the zone's base members: each member is
+    counted once, under the first matching rule in the precedence
+    DND > ALREADY_SUBSCRIBED > COOLDOWN > ROTATION_CONSUMED; 'available' =
+    none matched. Sums to base_members."""
+    row = db.execute(
+        text(f"""
+            SELECT count(*) AS base_members,
+                   count(*) FILTER (WHERE c = 1) AS dnd,
+                   count(*) FILTER (WHERE c = 2) AS already_subscribed,
+                   count(*) FILTER (WHERE c = 3) AS cooldown,
+                   count(*) FILTER (WHERE c = 4) AS rotation_consumed,
+                   count(*) FILTER (WHERE c = 0) AS available
+            FROM (
+                SELECT CASE WHEN {_DND} THEN 1 WHEN {_SUB} THEN 2 WHEN {_COOL} THEN 3 WHEN {_CONSUMED} THEN 4
+                            ELSE 0 END AS c
+                FROM campaign.base_members bm
+                WHERE bm.base_version_id = :bv AND bm.territory = :zone
+            ) x
+        """),
+        {"base_id": base_id, "bv": base_version_id, "zone": zone, "cycle": cycle, "excluded": excluded,
+         "category": category},
+    ).one()
+    return dict(row._mapping)
+
+
+def _select_into(db: Session, *, campaign_run_id: int, base_id: int, base_version_id: int, zone: str, cycle: int,
+                 quota: int, excluded: list[str], category: str) -> int:
+    if quota <= 0:
+        return 0
+    return db.execute(
+        text(f"""
+            WITH cand AS (
+                SELECT bm.customer_msisdn FROM campaign.base_members bm
+                WHERE bm.base_version_id = :bv AND bm.territory = :zone
+                  AND NOT {_DND} AND NOT {_SUB} AND NOT {_COOL} AND NOT {_CONSUMED}
+                  AND NOT EXISTS (SELECT 1 FROM campaign.audience_members am
+                                  WHERE am.campaign_run_id = :run_id AND am.customer_msisdn = bm.customer_msisdn)
+                ORDER BY bm.customer_msisdn
+                LIMIT :quota
+            ), reserved AS (
+                INSERT INTO campaign.rotation_members
+                    (base_id, customer_msisdn, zone, cycle_number, state, campaign_run_id, updated_at)
+                SELECT :base_id, customer_msisdn, :zone, :cycle, 'RESERVED', :run_id, now() FROM cand
+                ON CONFLICT (base_id, customer_msisdn) DO UPDATE
+                SET zone = EXCLUDED.zone, cycle_number = EXCLUDED.cycle_number, state = 'RESERVED',
+                    campaign_run_id = EXCLUDED.campaign_run_id, updated_at = now()
+                WHERE campaign.rotation_members.state <> 'RESERVED'
+                RETURNING customer_msisdn
+            )
+            INSERT INTO campaign.audience_members (campaign_run_id, customer_msisdn, zone, eligible, rotation_cycle)
+            SELECT :run_id, customer_msisdn, :zone, true, :cycle FROM reserved
+            ON CONFLICT (campaign_run_id, customer_msisdn) DO NOTHING
+        """),
+        {"run_id": campaign_run_id, "base_id": base_id, "bv": base_version_id, "zone": zone, "cycle": cycle,
+         "quota": quota, "excluded": excluded, "category": category},
+    ).rowcount
 
 
 def rotate_zone(
@@ -67,123 +181,91 @@ def rotate_zone(
     excluded_product_codes: list[str],
     cooldown_category: str | None,
 ) -> ZoneRotationResult:
-    """Selects the next `quota`-sized, not-yet-used slice of this zone's
-    eligible pool into audience_members for campaign_run_id, and advances
-    rotation_state - all in the caller's current transaction (commit is the
-    caller's responsibility, matching every other service function in this
-    codebase, so this composes cleanly with the distributed lock in
-    app.services.campaign_service).
-    """
-    row = db.execute(
-        text("""
-            INSERT INTO campaign.rotation_state (base_id, zone, last_offset, cycle_number)
-            VALUES (:base_id, :zone, 0, 1)
-            ON CONFLICT (base_id, zone) DO NOTHING
-            RETURNING last_offset, cycle_number
-        """),
-        {"base_id": base_id, "zone": zone},
-    ).first()
-    if row is None:
-        row = db.execute(
+    """Selects up to ``quota`` customers of ``zone`` for the run, in the
+    caller's transaction (caller commits). Takes the per-base advisory lock."""
+    excluded = list(excluded_product_codes or [])
+    category = cooldown_category or DEFAULT_COOLDOWN_CATEGORY
+    _lock_base(db, base_id)
+    cycle = _current_cycle(db, base_id, zone)
+    breakdown = zone_breakdown(db, base_id=base_id, base_version_id=base_version_id, zone=zone, cycle=cycle,
+                               excluded=excluded, category=category)
+    common = dict(campaign_run_id=campaign_run_id, base_id=base_id, base_version_id=base_version_id, zone=zone,
+                  excluded=excluded, category=category)
+    selected = _select_into(db, cycle=cycle, quota=quota, **common)
+    rolled_over = False
+    if selected < quota:
+        consumed_this_cycle = db.execute(
             text("""
-                SELECT last_offset, cycle_number FROM campaign.rotation_state
-                WHERE base_id = :base_id AND zone = :zone
-                FOR UPDATE
+                SELECT EXISTS (SELECT 1 FROM campaign.rotation_members
+                               WHERE base_id = :b AND zone = :z AND cycle_number = :c
+                                 AND state IN ('CONTACTED','AMBIGUOUS','FAILED','RESERVED'))
             """),
-            {"base_id": base_id, "zone": zone},
-        ).one()
-    last_offset, cycle_number = row.last_offset, row.cycle_number
-
-    eligible_cte = """
-        WITH eligible AS (
-            SELECT bm.customer_msisdn
-            FROM campaign.base_members bm
-            LEFT JOIN campaign.dnd_records dnd
-                   ON dnd.customer_msisdn = bm.customer_msisdn AND dnd.is_active
-            LEFT JOIN (
-                SELECT DISTINCT customer_msisdn FROM campaign.customer_subscription_state
-                WHERE is_subscribed AND product_code = ANY(:excluded_product_codes)
-            ) sub ON sub.customer_msisdn = bm.customer_msisdn
-            LEFT JOIN campaign.cooldown_state cd
-                   ON cd.customer_msisdn = bm.customer_msisdn
-                  AND cd.campaign_category = :cooldown_category
-                  AND cd.cooldown_until > now()
-            WHERE bm.base_version_id = :base_version_id
-              AND bm.territory = :zone
-              AND dnd.customer_msisdn IS NULL
-              AND sub.customer_msisdn IS NULL
-              AND cd.customer_msisdn IS NULL
-        ),
-        ranked AS (
-            SELECT customer_msisdn, row_number() OVER (ORDER BY customer_msisdn) AS rn
-            FROM eligible
-        )
-    """
-    params = {
-        "base_version_id": base_version_id,
-        "zone": zone,
-        "excluded_product_codes": excluded_product_codes,
-        "cooldown_category": cooldown_category,
-    }
-
-    total_eligible = db.execute(
-        text(f"{eligible_cte} SELECT count(*) FROM ranked"), params
-    ).scalar_one()
-
-    wrapped = False
-    effective_offset = last_offset
-    if effective_offset >= total_eligible:
-        # This zone's pool was fully consumed by a prior cycle - wrap and
-        # start the new cycle's slice from the top.
-        effective_offset = 0
-        cycle_number += 1
-        wrapped = True
-
-    inserted = db.execute(
-        text(f"""
-            {eligible_cte}
-            INSERT INTO campaign.audience_members (campaign_run_id, customer_msisdn, zone, eligible)
-            SELECT :campaign_run_id, customer_msisdn, :zone, true
-            FROM ranked
-            WHERE rn > :offset AND rn <= :offset + :quota
-            ON CONFLICT (campaign_run_id, customer_msisdn) DO NOTHING
-        """),
-        {**params, "campaign_run_id": campaign_run_id, "offset": effective_offset, "quota": quota},
-    ).rowcount
-
-    new_offset = min(effective_offset + quota, total_eligible)
+            {"b": base_id, "z": zone, "c": cycle},
+        ).scalar()
+        if consumed_this_cycle:
+            cycle += 1
+            rolled_over = True
+            db.execute(
+                text("""
+                    UPDATE campaign.rotation_state
+                    SET cycle_number = :c, cycle_started_at = now(), algorithm = 'membership_v2', updated_at = now()
+                    WHERE base_id = :b AND zone = :z
+                """),
+                {"b": base_id, "z": zone, "c": cycle},
+            )
+            selected += _select_into(db, cycle=cycle, quota=quota - selected, **common)
     db.execute(
         text("""
             UPDATE campaign.rotation_state
-            SET last_offset = :offset, cycle_number = :cycle,
-                total_eligible_at_cycle_start = :total, updated_at = now()
-            WHERE base_id = :base_id AND zone = :zone
+            SET total_eligible_at_cycle_start = COALESCE(:avail, total_eligible_at_cycle_start),
+                algorithm = 'membership_v2', updated_at = now()
+            WHERE base_id = :b AND zone = :z
         """),
-        {
-            "offset": new_offset,
-            "cycle": cycle_number,
-            "total": total_eligible,
-            "base_id": base_id,
-            "zone": zone,
-        },
+        {"b": base_id, "z": zone, "avail": breakdown["available"] if not rolled_over else None},
     )
+    result = ZoneRotationResult(zone=zone, quota=quota, selected=selected, cycle_number=cycle,
+                                rolled_over=rolled_over, breakdown=breakdown)
+    logger.info("rotation.zone_rotated", campaign_run_id=campaign_run_id, zone=zone, quota=quota, selected=selected,
+                cycle_number=cycle, rolled_over=rolled_over, available_before=breakdown["available"])
+    return result
 
-    logger.info(
-        "rotation.zone_rotated",
-        campaign_run_id=campaign_run_id,
-        zone=zone,
-        selected=inserted,
-        total_eligible_in_zone=total_eligible,
-        new_offset=new_offset,
-        cycle_number=cycle_number,
-        wrapped=wrapped,
-    )
 
-    return ZoneRotationResult(
-        zone=zone,
-        selected=inserted,
-        total_eligible_in_zone=total_eligible,
-        last_offset=new_offset,
-        cycle_number=cycle_number,
-        wrapped=wrapped,
-    )
+def finalize_run(db: Session, campaign_run_id: int) -> dict:
+    """Resolves the run's RESERVED memberships from its messages (caller
+    commits). Per customer, across channels:
+    any SENT -> CONTACTED; else any FAILED_UNCONFIRMED -> AMBIGUOUS;
+    else a permanent gateway rejection -> FAILED; else (suppressed,
+    cancelled, never queued, transient retries exhausted) -> RELEASED."""
+    rows = db.execute(
+        text("""
+            WITH agg AS (
+                SELECT customer_msisdn,
+                       bool_or(status = 'SENT') AS sent,
+                       bool_or(status = 'FAILED_UNCONFIRMED') AS ambiguous,
+                       bool_or(status = 'DEAD' AND last_outcome = 'REJECTED_PERMANENT') AS rejected
+                FROM campaign.messages WHERE campaign_run_id = :run
+                GROUP BY customer_msisdn
+            )
+            UPDATE campaign.rotation_members rm
+            SET state = CASE WHEN agg.sent THEN 'CONTACTED' WHEN agg.ambiguous THEN 'AMBIGUOUS'
+                             WHEN agg.rejected THEN 'FAILED' ELSE 'RELEASED' END,
+                updated_at = now()
+            FROM agg
+            WHERE rm.campaign_run_id = :run AND rm.state = 'RESERVED' AND rm.customer_msisdn = agg.customer_msisdn
+            RETURNING rm.state
+        """),
+        {"run": campaign_run_id},
+    ).all()
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r.state] = counts.get(r.state, 0) + 1
+    released_unqueued = db.execute(
+        text("""
+            UPDATE campaign.rotation_members SET state = 'RELEASED', updated_at = now()
+            WHERE campaign_run_id = :run AND state = 'RESERVED'
+        """),
+        {"run": campaign_run_id},
+    ).rowcount
+    counts["RELEASED"] = counts.get("RELEASED", 0) + released_unqueued
+    logger.info("rotation.run_finalized", campaign_run_id=campaign_run_id, **counts)
+    return counts

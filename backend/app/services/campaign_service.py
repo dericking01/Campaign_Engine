@@ -4,9 +4,9 @@ generate_audience() is the resumable entry point invoked by
 worker-audience: iterates the campaign's configured zone allocations,
 skipping any zone that already has rows for this campaign_run_id (see
 app.rotation.engine's module docstring for why that's a valid and
-sufficient resumability check), rotating each remaining zone under the
-campaign:lock:rotation:{base_id} distributed lock so two workers can never
-race on the same base's rotation_state.
+sufficient resumability check). Phase 2: concurrency is guarded inside
+the engine by a Postgres advisory lock per base (no Redis lock), and the
+snapshot records a non-overlapping exclusion breakdown per zone.
 """
 
 import math
@@ -16,9 +16,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.logging import get_logger
-from app.models.bases import BaseVersion
 from app.models.campaigns import Campaign, CampaignRun, CampaignZoneAllocation
-from app.redis.locks import LockNotAcquired, distributed_lock
 from app.rotation.engine import rotate_zone, zone_already_processed
 
 logger = get_logger(component="campaign_service")
@@ -83,6 +81,16 @@ def create_run_and_request_audience(db: Session, campaign_id: int, run_date: dat
 
 
 def generate_audience(db: Session, campaign_run_id: int) -> None:
+    """Generates the run's audience zone by zone (one transaction per zone,
+    see app.rotation.engine). Resumable: zones already holding rows for this
+    run are skipped. Fails closed (run -> FAILED with status_reason) when
+    the subscriber projection the campaign relies on is stale."""
+    import json
+    import time
+
+    from app.observability import metrics
+    from app.services import eligibility_service as elig
+
     run = db.get(CampaignRun, campaign_run_id)
     if run is None:
         raise ValueError(f"campaign_run {campaign_run_id} not found")
@@ -94,6 +102,20 @@ def generate_audience(db: Session, campaign_run_id: int) -> None:
     if campaign is None:
         raise ValueError(f"campaign {run.campaign_id} not found")
 
+    stale = elig.projection_freshness(db, list(campaign.product_exclusion_codes or []))
+    if stale:
+        reason = f"audience generation refused: {elig.ProjectionStale(stale)}"
+        db.execute(
+            text("""UPDATE campaign.campaign_runs SET status = 'FAILED', status_reason = :r, updated_at = now()
+                    WHERE id = :id AND status IN ('PENDING','AUDIENCE_GENERATING')"""),
+            {"id": campaign_run_id, "r": reason[:500]},
+        )
+        db.commit()
+        metrics.incr("eligibility:projection_stale_refusals")
+        logger.error("audience.refused_projection_stale", campaign_run_id=campaign_run_id, stale=stale)
+        return
+
+    started = time.monotonic()
     db.execute(
         text("UPDATE campaign.campaign_runs SET status = 'AUDIENCE_GENERATING', updated_at = now() WHERE id = :id"),
         {"id": campaign_run_id},
@@ -101,35 +123,31 @@ def generate_audience(db: Session, campaign_run_id: int) -> None:
     db.commit()
 
     base_version_id = _current_base_version_id(db, campaign.base_id)
-
     allocations = (
         db.query(CampaignZoneAllocation).filter(CampaignZoneAllocation.campaign_id == campaign.id).all()
     )
     quotas = _resolve_zone_quotas(campaign, allocations)
 
-    total_selected = 0
+    zones: dict[str, dict] = {}
     for zone, quota in quotas.items():
         if zone_already_processed(db, campaign_run_id, zone):
             logger.info("audience.zone_already_done", campaign_run_id=campaign_run_id, zone=zone)
             continue
-        try:
-            with distributed_lock(f"campaign:lock:rotation:{campaign.base_id}", ttl_seconds=600):
-                result = rotate_zone(
-                    db,
-                    campaign_run_id=campaign_run_id,
-                    base_id=campaign.base_id,
-                    base_version_id=base_version_id,
-                    zone=zone,
-                    quota=quota,
-                    excluded_product_codes=campaign.product_exclusion_codes,
-                    cooldown_category=campaign.cooldown_category,
-                )
-                db.commit()
-                total_selected += result.selected
-        except LockNotAcquired:
-            db.rollback()
-            logger.info("audience.rotation_locked_elsewhere", base_id=campaign.base_id, zone=zone)
-            raise
+        z_started = time.monotonic()
+        result = rotate_zone(
+            db,
+            campaign_run_id=campaign_run_id,
+            base_id=campaign.base_id,
+            base_version_id=base_version_id,
+            zone=zone,
+            quota=quota,
+            excluded_product_codes=campaign.product_exclusion_codes,
+            cooldown_category=campaign.cooldown_category,
+        )
+        db.commit()
+        zones[zone] = {**result.breakdown, "quota": quota, "selected": result.selected,
+                       "shortfall": result.shortfall, "cycle": result.cycle_number,
+                       "rolled_over": result.rolled_over, "seconds": round(time.monotonic() - z_started, 2)}
 
     snapshot_exists = db.execute(
         text("SELECT 1 FROM campaign.audience_snapshots WHERE campaign_run_id = :id"),
@@ -143,28 +161,39 @@ def generate_audience(db: Session, campaign_run_id: int) -> None:
             """),
             {"id": campaign_run_id},
         ).one()
+        keys = ("base_members", "dnd", "already_subscribed", "cooldown", "rotation_consumed", "available",
+                "quota", "selected", "shortfall")
+        breakdown = {
+            "definition": "Per zone, each base member is counted once under the first matching rule "
+                          "(DND > ALREADY_SUBSCRIBED > COOLDOWN > ROTATION_CONSUMED); 'available' matched none. "
+                          "Counts are taken before selection; categories do not overlap and sum to base_members.",
+            "zones": zones,
+            "totals": {k: sum(z.get(k, 0) for z in zones.values()) for k in keys},
+            "generation_seconds": round(time.monotonic() - started, 2),
+        }
         db.execute(
             text("""
                 INSERT INTO campaign.audience_snapshots
                     (campaign_run_id, base_version_id, dnd_list_id, generated_at,
                      total_candidates, total_eligible, exclusion_breakdown)
-                VALUES (:run_id, :base_version_id, :dnd_list_id, :generated_at, :total, :eligible, :breakdown)
+                VALUES (:run_id, :base_version_id, :dnd_list_id, :generated_at, :total, :eligible,
+                        CAST(:breakdown AS jsonb))
             """),
             {
                 "run_id": campaign_run_id,
                 "base_version_id": base_version_id,
                 "dnd_list_id": campaign.dnd_list_id,
                 "generated_at": datetime.now(timezone.utc),
-                "total": totals.total,
+                "total": breakdown["totals"]["base_members"],
                 "eligible": totals.eligible,
-                "breakdown": "{}",
+                "breakdown": json.dumps(breakdown),
             },
         )
 
     db.execute(
         text("""
             UPDATE campaign.campaign_runs SET
-                status = 'READY',
+                status = 'READY', status_reason = NULL,
                 audience_snapshot_id = (SELECT id FROM campaign.audience_snapshots WHERE campaign_run_id = :id),
                 updated_at = now()
             WHERE id = :id
@@ -172,4 +201,7 @@ def generate_audience(db: Session, campaign_run_id: int) -> None:
         {"id": campaign_run_id},
     )
     db.commit()
-    logger.info("audience.generated", campaign_run_id=campaign_run_id, total_selected=total_selected)
+    elapsed = time.monotonic() - started
+    metrics.observe("audience:generation", elapsed)
+    logger.info("audience.generated", campaign_run_id=campaign_run_id,
+                total_selected=sum(z["selected"] for z in zones.values()), seconds=round(elapsed, 2))
