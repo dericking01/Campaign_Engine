@@ -160,6 +160,7 @@ class SendSmsHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):  # noqa: N802
+        recv_ms = round(time.time() * 1000, 3)  # arrival, before simulated latency (TPS measurement)
         u = urlparse(self.path)
         if u.path != "/cgi-bin/sendsms":
             return self._reply(404, "Unknown request")
@@ -177,7 +178,7 @@ class SendSmsHandler(BaseHTTPRequestHandler):
             return self._reply(400, "Missing receiver number, rejected")
 
         mode = _rule_for(to)
-        base = {"port": port, "from": sender, "to": to, "text": text, "mode": mode}
+        base = {"port": port, "from": sender, "to": to, "text": text, "mode": mode, "recv_ms": recv_ms}
         if mode == "reject":
             _record({**base, "http_status": 400, "accepted": False})
             return self._reply(400, "3: Rejected by mock (permanent)")

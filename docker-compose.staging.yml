@@ -237,6 +237,10 @@ services:
   worker-dispatch-sms:
     <<: *worker-defaults
     environment: { WORKER_TYPE: dispatch-sms }
+    # Phase 2 measurement: one Python process is CPU-bound at ~85 TPS; three
+    # replicas (8 submissions each, over the 12 partitions) sustain ~138 of
+    # the 140 TPS allocation. Production replica counts are unchanged.
+    scale: 3
     cpus: 1
     mem_limit: 768m
     # in-flight submissions finish and record their outcome before exit

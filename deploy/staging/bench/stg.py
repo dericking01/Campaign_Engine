@@ -29,10 +29,25 @@ PG = f"{PROJECT}-postgres-1"
 _token: str | None = None
 
 
+TOKEN_CACHE = ROOT / "deploy/staging/fixtures/out/bench/.session_token"  # gitignored, mode 600
+
+
 def token() -> str:
+    """Reuses one portal session across bench processes (each new login
+    sends the staging admin an OTP, and the unchanged 5-per-15-minutes OTP
+    limit must not be tripped by tooling). Falls back to a real 2FA login
+    when the cached session is gone."""
     global _token
+    if _token is None and TOKEN_CACHE.exists():
+        cached = TOKEN_CACHE.read_text().strip()
+        s, _ = http("GET", "/api/v1/auth/me", token=cached)
+        if s == 200:
+            _token = cached
     if _token is None:
         _token, _ = st.login(ENV["SUPER_EMAIL"], ENV["SUPER_PASSWORD"])
+        TOKEN_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        TOKEN_CACHE.touch(mode=0o600)
+        TOKEN_CACHE.write_text(_token)
     return _token
 
 

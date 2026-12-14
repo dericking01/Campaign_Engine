@@ -43,7 +43,11 @@ def per_second(ts_list: list[float]) -> dict:
 
 
 def parse_ts(m: dict) -> float:
-    if "ts_ms" in m:
+    """Gateway arrival time: recv_ms (before the mock's simulated latency)
+    when recorded, else the response timestamp."""
+    if m.get("recv_ms"):
+        return m["recv_ms"] / 1000.0
+    if m.get("ts_ms"):
         return m["ts_ms"] / 1000.0
     return datetime.strptime(m["ts"], "%Y-%m-%dT%H:%M:%S%z").timestamp()
 
@@ -58,6 +62,7 @@ for line in open("/data/submissions.jsonl"):
         continue
     if m["id"] > after and (m.get("text") or "").startswith(prefix):
         print(json.dumps({"id": m["id"], "port": m.get("port"), "ts": m.get("ts"), "ts_ms": m.get("ts_ms"),
+                          "recv_ms": m.get("recv_ms"),
                           "accepted": m.get("accepted"),
                           "to": hashlib.sha256(m["to"].encode()).hexdigest()[:16]}))
 """
@@ -71,9 +76,6 @@ def mock_records_since(after_id: int, prefix: str) -> list[dict]:
         ["docker", "exec", f"{stg.PROJECT}-mock-kannel-1", "python3", "-c", _EXTRACT, str(after_id), prefix],
         capture_output=True, text=True, timeout=1800, check=True)
     rows = [json.loads(ln) for ln in out.stdout.splitlines() if ln]
-    for r in rows:
-        if r.get("ts_ms") is None:
-            r.pop("ts_ms", None)
     return rows
 
 
