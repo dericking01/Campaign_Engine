@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import secrets
+import subprocess
 import sys
 import time
 import urllib.error
@@ -182,14 +183,15 @@ def t_recovery():
     st, r2 = http("POST", "/api/v1/auth/forgot-password/reset",
                   {"pending_token": r["pending_token"], "code": code, "new_password": new_pw})
     assert st == 200, f"reset HTTP {st}: {r2}"
-    tok, _ = login(ENV["SUPER_EMAIL"], new_pw)
-    CTX["admin_token"] = tok
-    # persist the rotated staging admin password so later runs can log in
+    # persist the rotated staging admin password FIRST, so a later failure
+    # in this test can never leave the staging admin with an unknown password
     p = ROOT / ".env.staging"
     p.write_text("\n".join(
         (f"SUPER_PASSWORD={new_pw}" if ln.startswith("SUPER_PASSWORD=") else ln)
         for ln in p.read_text().splitlines()) + "\n")
     ENV["SUPER_PASSWORD"] = new_pw
+    tok, _ = login(ENV["SUPER_EMAIL"], new_pw)
+    CTX["admin_token"] = tok
     text = msg[0]["text"] if msg else ""
     return f"reset OTP via mock, reset ok, re-login with new password ok (recovery SMS len={len(text)})"
 
@@ -280,7 +282,9 @@ def t_sync():
     st, r = http("POST", "/api/v1/subscriptions/sync", {"product_code": "AFYACALL_SUBSCRIBER"},
                  token=CTX["admin_token"], timeout=120)
     assert st == 200, f"HTTP {st}: {r}"
-    assert r.get("upserted") == 1750, f"expected 1750 distinct active subscribers, got {r}"
+    # Phase 2: 'upserted' counts rows that changed (0 on a repeat sync);
+    # 'subscribed' is the projection's total active subscribers.
+    assert r.get("subscribed") == 1750, f"expected 1750 distinct active subscribers, got {r}"
     return f"{r}"
 
 
@@ -331,11 +335,15 @@ def t_run():
     st, stats = mock("GET", "/admin/stats")
     st, msgs = mock("GET", "/admin/messages?limit=500")
     run_msgs = [m for m in msgs if m["id"] > before]
+    repeats = sum(1 for m in run_msgs if m.get("duplicate_of"))
+    # same text to the same recipient as an earlier run = re-contact inside the 7-day cooldown
+    assert repeats == 0, f"{repeats} recipients re-messaged with identical text (cooldown/rotation not honoured)"
     excl_overlap = None
     CTX["run_status"] = status
     return (f"run {rid}: final status={status}; audience members(page)={len(mem)}; "
             f"message summary={summ}; mock received {len(run_msgs)} submissions for this run, "
-            f"duplicates(total)={stats['duplicates']}; synthetic 255799 prefix only="
+            f"repeat (to,text) acceptances in this run={sum(1 for m in run_msgs if m.get('duplicate_of'))} "
+            f"(mock lifetime {stats['duplicates']}); synthetic 255799 prefix only="
             f"{all(m['to'].startswith('255799') for m in run_msgs)}")
 
 
@@ -371,12 +379,26 @@ TESTS = [t_portal, t_login, t_wrong_otp, t_recovery, t_users, t_base, t_dnd, t_s
          t_reporting]
 
 
+def reset_auth_throttle():
+    """Each run legitimately sends the staging admin ~3 OTPs, so back-to-back
+    runs would trip the (unchanged) 5-per-15-minutes OTP limit. Clearing the
+    staging Redis throttle counters is equivalent to waiting out the window;
+    the limits themselves are never changed for tests."""
+    keys = subprocess.run(
+        ["docker", "exec", "campaign-engine-staging-redis-1", "redis-cli", "--scan", "--pattern", "auth:rl:*"],
+        capture_output=True, text=True, check=True).stdout.split()
+    if keys:
+        subprocess.run(["docker", "exec", "campaign-engine-staging-redis-1", "redis-cli", "DEL", *keys],
+                       capture_output=True, check=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--results", default=str(ROOT / "deploy/staging/fixtures/out/smoke_results.json"))
     ap.add_argument("--only", default="")
     a = ap.parse_args()
     only = set(filter(None, a.only.split(",")))
+    reset_auth_throttle()
     for t in TESTS:
         if not only or t.__name__ in only:
             t()
