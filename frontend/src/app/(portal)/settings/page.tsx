@@ -1,14 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { MapPin, Pencil, RefreshCw, Zap } from "lucide-react";
+import { Pencil, RefreshCw, Zap } from "lucide-react";
 import { api, ApiError } from "@/services/api";
 import { useAuth } from "@/features/auth/AuthProvider";
-import type { ChannelConfigItem, ZoneConfig } from "@/types";
+import type { ChannelConfigItem } from "@/types";
+import { ZonesCard } from "@/features/settings/ZonesCard";
 import { PageHeader } from "@/components/PageHeader";
 import {
   Alert,
-  Badge,
   Button,
   Card,
   CardHeader,
@@ -24,7 +24,6 @@ import {
 
 export default function SettingsPage() {
   const { can } = useAuth();
-  const [zones, setZones] = useState<ZoneConfig[] | null>(null);
   const [channels, setChannels] = useState<ChannelConfigItem[] | null>(null);
   const [editingChannel, setEditingChannel] = useState<string | null>(null);
   const [editSenderId, setEditSenderId] = useState("");
@@ -39,7 +38,6 @@ export default function SettingsPage() {
   }, []);
 
   useEffect(() => {
-    api.zones().then((data) => setZones(data as ZoneConfig[])).catch(() => setZones([]));
     refreshChannels();
   }, [refreshChannels]);
 
@@ -85,43 +83,7 @@ export default function SettingsPage() {
       <PageHeader title="System Configuration" description="Zones, channel gateway allocation and subscriber sync." />
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-        <Card padded={false}>
-          <div className="p-6 pb-0">
-            <CardHeader title="Zones" />
-          </div>
-          {!zones ? (
-            <div className="px-6 pb-6 text-[13.5px] text-ink-muted">Loading...</div>
-          ) : zones.length === 0 ? (
-            <EmptyState
-              icon={<MapPin />}
-              title="No zones configured yet"
-              description="Seed via the campaign.zone_configs table."
-            />
-          ) : (
-            <Table>
-              <THead>
-                <TR>
-                  <TH>Code</TH>
-                  <TH>Label</TH>
-                  <TH>Status</TH>
-                </TR>
-              </THead>
-              <TBody>
-                {zones.map((z) => (
-                  <TR key={z.id}>
-                    <TD className="font-medium">{z.code}</TD>
-                    <TD className="text-ink-muted">{z.label}</TD>
-                    <TD>
-                      <Badge tone={z.is_active ? "success" : "neutral"}>
-                        {z.is_active ? "Active" : "Inactive"}
-                      </Badge>
-                    </TD>
-                  </TR>
-                ))}
-              </TBody>
-            </Table>
-          )}
-        </Card>
+        <ZonesCard canConfigure={can("system:configure")} />
 
         <Card>
           <CardHeader

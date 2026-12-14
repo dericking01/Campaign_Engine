@@ -29,7 +29,9 @@ import type {
   RoleDetail,
   StaffContact,
   UserAccount,
+  ZoneCandidates,
   ZoneConfig,
+  ZoneSeedResult,
 } from "@/types";
 
 const API_PREFIX = "/api/v1";
@@ -116,6 +118,25 @@ export const api = {
   campaigns: () => apiFetch<CampaignSummary[]>("/campaigns"),
   imports: () => apiFetch("/imports"),
   zones: () => apiFetch<ZoneConfig[]>("/system/zones"),
+  createZone: (body: { code: string; label: string; parent_zone_id?: number | null }) =>
+    apiFetch<ZoneConfig>("/system/zones", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  updateZone: (id: number, patch: { label?: string; is_active?: boolean }) =>
+    apiFetch<ZoneConfig>(`/system/zones/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    }),
+  zoneCandidates: (baseId: number) => apiFetch<ZoneCandidates>(`/system/zones/base-candidates/${baseId}`),
+  seedZonesFromBase: (baseId: number) =>
+    apiFetch<ZoneSeedResult>("/system/zones/seed-from-base", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ base_id: baseId }),
+    }),
   channels: () => apiFetch<ChannelConfigItem[]>("/system/channels"),
   rateLimitStatus: () => apiFetch<RateLimitStatus>("/system/rate-limit-status"),
 

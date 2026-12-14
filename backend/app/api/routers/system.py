@@ -9,6 +9,7 @@ from app.core.deps import require_action
 from app.core.permissions import Action
 from app.models.config import ChannelConfig, ZoneConfig
 from app.models.user import User
+from app.services import zone_service
 from app.services.audit import write_audit_log
 
 router = APIRouter(prefix="/system", tags=["system"])
@@ -44,6 +45,125 @@ class ChannelConfigOut(BaseModel):
 )
 def list_zones(db: Session = Depends(get_db)) -> list[ZoneConfig]:
     return db.query(ZoneConfig).order_by(ZoneConfig.code).all()
+
+
+class ZoneCreateRequest(BaseModel):
+    code: str
+    label: str
+    parent_zone_id: int | None = None
+
+
+class ZoneUpdateRequest(BaseModel):
+    label: str | None = None
+    parent_zone_id: int | None = None
+    clear_parent: bool = False
+    is_active: bool | None = None
+
+
+class SeedZonesRequest(BaseModel):
+    base_id: int
+
+
+def _zone_http(exc: zone_service.ZoneError) -> HTTPException:
+    return HTTPException(status.HTTP_409_CONFLICT if exc.conflict else status.HTTP_400_BAD_REQUEST, str(exc))
+
+
+def _zone_dict(z: ZoneConfig) -> dict:
+    return {"code": z.code, "label": z.label, "parent_zone_id": z.parent_zone_id, "is_active": z.is_active}
+
+
+@router.post("/zones", response_model=ZoneConfigOut, status_code=status.HTTP_201_CREATED)
+def create_zone(
+    req: ZoneCreateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_action(Action.SYSTEM_CONFIGURE)),
+) -> ZoneConfig:
+    try:
+        code = zone_service.normalise_code(req.code)
+        label = zone_service.validate_label(req.label)
+        zone_service.validate_parent(db, None, req.parent_zone_id)
+    except zone_service.ZoneError as exc:
+        raise _zone_http(exc) from exc
+    if db.query(ZoneConfig).filter(ZoneConfig.code == code).first():
+        raise HTTPException(status.HTTP_409_CONFLICT, f"zone {code} already exists")
+    zone = ZoneConfig(code=code, label=label, parent_zone_id=req.parent_zone_id, is_active=True)
+    db.add(zone)
+    db.flush()
+    write_audit_log(db, actor_id=current_user.id, action="zone_config.create", entity_type="zone_config",
+                    entity_id=code, new_value=_zone_dict(zone))
+    db.commit()
+    return zone
+
+
+@router.patch("/zones/{zone_id}", response_model=ZoneConfigOut)
+def update_zone(
+    zone_id: int,
+    req: ZoneUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_action(Action.SYSTEM_CONFIGURE)),
+) -> ZoneConfig:
+    """Label, parent and active flag. The code never changes (campaign
+    allocations reference it). Deactivating a zone that a campaign with an
+    unfinished run allocates to is refused (409) - finish or stop the run
+    first."""
+    zone = db.query(ZoneConfig).filter(ZoneConfig.id == zone_id).with_for_update().first()
+    if zone is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "zone not found")
+    old = _zone_dict(zone)
+    try:
+        if req.label is not None:
+            zone.label = zone_service.validate_label(req.label)
+        if req.clear_parent:
+            zone.parent_zone_id = None
+        elif req.parent_zone_id is not None:
+            zone_service.validate_parent(db, zone.id, req.parent_zone_id)
+            zone.parent_zone_id = req.parent_zone_id
+        if req.is_active is False and zone.is_active:
+            runs = zone_service.runs_using_zone(db, zone.code)
+            if runs:
+                raise zone_service.ZoneError(
+                    f"zone {zone.code} is allocated by unfinished run(s) {runs}; finish or stop them first",
+                    conflict=True,
+                )
+        if req.is_active is not None:
+            zone.is_active = req.is_active
+    except zone_service.ZoneError as exc:
+        db.rollback()
+        raise _zone_http(exc) from exc
+    db.flush()
+    write_audit_log(db, actor_id=current_user.id, action="zone_config.update", entity_type="zone_config",
+                    entity_id=zone.code, old_value=old, new_value=_zone_dict(zone))
+    db.commit()
+    return zone
+
+
+@router.get("/zones/base-candidates/{base_id}", dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))])
+def zone_candidates(base_id: int, db: Session = Depends(get_db)) -> dict:
+    """The base's territories (from its current version) and whether each
+    is already a configured zone."""
+    try:
+        return zone_service.base_zone_candidates(db, base_id)
+    except zone_service.ZoneError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+
+
+@router.post("/zones/seed-from-base")
+def seed_zones_from_base(
+    req: SeedZonesRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_action(Action.SYSTEM_CONFIGURE)),
+) -> dict:
+    """Creates missing zones from a base's territories (never modifies or
+    re-activates existing ones)."""
+    try:
+        result = zone_service.seed_from_base(db, req.base_id)
+    except zone_service.ZoneError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    if result["created"]:
+        write_audit_log(db, actor_id=current_user.id, action="zone_config.seed_from_base",
+                        entity_type="base", entity_id=str(req.base_id), new_value=result)
+    db.commit()
+    return result
 
 
 @router.get(

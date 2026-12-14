@@ -119,13 +119,13 @@ def create_campaign(
     known_zones = {
         row[0]
         for row in db.execute(
-            text("SELECT code FROM campaign.zone_configs WHERE code = ANY(:codes)"),
+            text("SELECT code FROM campaign.zone_configs WHERE code = ANY(:codes) AND is_active"),
             {"codes": [a.zone_code for a in req.zone_allocations]},
         ).all()
     }
     unknown = {a.zone_code for a in req.zone_allocations} - known_zones
     if unknown:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Unknown zone code(s): {unknown}")
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Unknown or inactive zone code(s): {unknown}")
 
     if req.zone_quota_mode == "PERCENT":
         if not req.daily_target or req.daily_target <= 0:

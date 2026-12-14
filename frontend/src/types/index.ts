@@ -124,6 +124,28 @@ export interface ZoneConfig {
   is_active: boolean;
 }
 
+export interface ZoneCandidate {
+  territory: string;
+  members: number;
+  code: string | null;
+  valid: boolean;
+  configured: boolean;
+  active: boolean | null;
+  matches_verbatim: boolean;
+}
+
+export interface ZoneCandidates {
+  base_id: number;
+  base_version_id: number;
+  zones: ZoneCandidate[];
+}
+
+export interface ZoneSeedResult {
+  base_id: number;
+  created: string[];
+  skipped: { territory: string; reason: string }[];
+}
+
 export interface ChannelConfigItem {
   channel: string;
   sender_id: string;

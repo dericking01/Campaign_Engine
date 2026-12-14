@@ -128,8 +128,20 @@ def generate_audience(db: Session, campaign_run_id: int) -> None:
     )
     quotas = _resolve_zone_quotas(campaign, allocations)
 
+    inactive = {
+        r.code
+        for r in db.execute(
+            text("SELECT code FROM campaign.zone_configs WHERE code = ANY(:codes) AND NOT is_active"),
+            {"codes": list(quotas)},
+        )
+    }
     zones: dict[str, dict] = {}
     for zone, quota in quotas.items():
+        if zone in inactive:
+            # A deactivated zone is not targeted; recorded, never silent.
+            zones[zone] = {"quota": quota, "selected": 0, "shortfall": quota, "skipped": "ZONE_INACTIVE"}
+            logger.warning("audience.zone_inactive_skipped", campaign_run_id=campaign_run_id, zone=zone)
+            continue
         if zone_already_processed(db, campaign_run_id, zone):
             logger.info("audience.zone_already_done", campaign_run_id=campaign_run_id, zone=zone)
             continue
