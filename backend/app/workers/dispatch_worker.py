@@ -117,13 +117,22 @@ def _record_outcome_with_retry(claim, cand, result) -> None:
             db.close()
 
 
+def _release(claim) -> bool:
+    db = SessionLocal()
+    try:
+        return ds.release_claim(db, claim)
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        logger.error("dispatch.release_claim_failed", message_id=claim.message_id, error_type=type(exc).__name__)
+        return False
+    finally:
+        db.close()
+
+
 def submit_one(rec: Record, cand: elig.DispatchCandidate) -> None:
     """Runs in the worker pool. Sets rec.resolved once the record no longer
     needs redelivery. Raises on pre-claim infrastructure failure."""
     cmd = rec.command
-    if not acquire_blocking(CHANNEL, max_wait_seconds=settings.dispatch_ratelimit_max_wait_seconds):
-        metrics.incr(f"dispatch:{CHANNEL}:ratelimit_timeouts")
-        return  # unresolved, still QUEUED - retried
     db = SessionLocal()
     try:
         claim = ds.claim_message(db, message_id=cand.message_id, campaign_run_id=cand.campaign_run_id,
@@ -133,7 +142,20 @@ def submit_one(rec: Record, cand: elig.DispatchCandidate) -> None:
     if claim is None:
         rec.resolved = True  # raced with pause/stop/another delivery - nothing to do
         return
-    rec.resolved = True  # claimed: must never be re-sent from this record
+    # The rate-limit slot is taken AFTER the claim commit and immediately
+    # before the request, so the gateway sees the limiter's spacing (the
+    # claim commit's variable latency no longer sits between slot and send).
+    try:
+        slot = acquire_blocking(CHANNEL, max_wait_seconds=settings.dispatch_ratelimit_max_wait_seconds)
+    except RateLimiterUnavailable:
+        _release(claim)
+        raise  # fail closed: unresolved, retried once Redis is back
+    if not slot:
+        metrics.incr(f"dispatch:{CHANNEL}:ratelimit_timeouts")
+        if not _release(claim):
+            rec.resolved = True  # could not un-claim: the claim reaper resolves it conservatively
+        return  # unresolved, back to QUEUED - retried
+    rec.resolved = True  # claimed and about to send: must never be re-sent from this record
     result = ds.submit_claimed(claim, text_body=cmd.get("text"), sender_id=cmd.get("sender_id") or "")
     metrics.incr(f"dispatch:{CHANNEL}:gateway_requests", rate=True)
     _record_outcome_with_retry(claim, cand, result)

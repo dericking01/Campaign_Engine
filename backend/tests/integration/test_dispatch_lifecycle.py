@@ -317,3 +317,35 @@ def test_stranded_queued_republished_only_after_watermark(db, published):
     assert rec.republish_stranded(db, consumed_before={"SMS": now}) == 2
     assert rec.republish_stranded(db, consumed_before={"SMS": now}) == 0  # updated_at moved: not again immediately
     assert db.execute(text("SELECT count(*) FROM campaign.events WHERE event_type='dispatch.command'")).scalar() == 2
+
+
+def test_no_rate_limit_slot_after_claim_releases_to_queued(db, published, monkeypatch):
+    """The slot is taken after the claim; if none comes in time (or Redis
+    fails) the never-sent claim is released, attempt not counted."""
+    import pytest
+
+    from app.redis.ratelimit import RateLimiterUnavailable
+    from app.workers import dispatch_worker as dw
+
+    rid = started_run(db, published, n=2)
+    mids = message_ids(db, rid)
+    cands = {c.message_id: c for c in elig.load_dispatch_candidates(db, rid, mids)}
+    sent = []
+    monkeypatch.setattr(ds, "submit_claimed", lambda *a, **k: sent.append(a))
+
+    monkeypatch.setattr(dw, "acquire_blocking", lambda *a, **k: False)
+    rec1 = dw.Record(msg=None, command={"message_id": mids[0], "campaign_run_id": rid})
+    dw.submit_one(rec1, cands[mids[0]])
+    assert rec1.resolved is False and not sent
+
+    def down(*a, **k):
+        raise RateLimiterUnavailable("redis down")
+    monkeypatch.setattr(dw, "acquire_blocking", down)
+    rec2 = dw.Record(msg=None, command={"message_id": mids[1], "campaign_run_id": rid})
+    with pytest.raises(RateLimiterUnavailable):
+        dw.submit_one(rec2, cands[mids[1]])
+    assert rec2.resolved is False and not sent
+
+    rows = db.execute(text("SELECT status, attempt_count, claim_token FROM campaign.messages "
+                           "WHERE campaign_run_id = :r"), {"r": rid}).all()
+    assert all(r.status == "QUEUED" and r.attempt_count == 0 and r.claim_token is None for r in rows)

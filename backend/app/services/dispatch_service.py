@@ -483,6 +483,26 @@ def claim_message(db: Session, *, message_id: int, campaign_run_id: int, worker_
     return Claim(message_id, campaign_run_id, row.customer_msisdn, row.attempt_count, token, worker_id)
 
 
+def release_claim(db: Session, claim: Claim) -> bool:
+    """Undoes a claim that was never sent (no rate-limit slot in time, or
+    the limiter is unavailable): SUBMITTING -> QUEUED, attempt not counted.
+    Guarded by the claim token, so it can never undo a claim a recovery
+    sweep or another worker has since resolved. Safe because the gateway
+    was not contacted."""
+    n = db.execute(
+        text("""
+            UPDATE campaign.messages
+            SET status = 'QUEUED', attempt_count = GREATEST(attempt_count - 1, 0), claim_token = NULL,
+                claimed_at = NULL, claimed_by = NULL, updated_at = now()
+            WHERE campaign_run_id = :rid AND id = :mid AND status = 'SUBMITTING'
+              AND claim_token = CAST(:tok AS uuid)
+        """),
+        {"rid": claim.campaign_run_id, "mid": claim.message_id, "tok": claim.claim_token},
+    ).rowcount
+    db.commit()
+    return n == 1
+
+
 def retry_backoff_seconds(attempt_count: int) -> int:
     return min(30 * (2 ** max(attempt_count - 1, 0)), settings.retry_max_backoff_seconds)
 
