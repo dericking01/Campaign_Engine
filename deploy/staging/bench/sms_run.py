@@ -63,6 +63,7 @@ for line in open("/data/submissions.jsonl"):
     if m["id"] > after and (m.get("text") or "").startswith(prefix):
         print(json.dumps({"id": m["id"], "port": m.get("port"), "ts": m.get("ts"), "ts_ms": m.get("ts_ms"),
                           "recv_ms": m.get("recv_ms"),
+                          "channel_tag": (m["text"][len(prefix):].split() or [""])[0],
                           "accepted": m.get("accepted"),
                           "to": hashlib.sha256(m["to"].encode()).hexdigest()[:16]}))
 """
