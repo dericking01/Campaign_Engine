@@ -5,7 +5,7 @@ pandas' CSV parsers for the initial row-splitting pass. This is not a
 performance shortcut - it is a direct fix for a real bug class found in the
 legacy codebase: `not_in_base.py` documents real AfyaCall source files where
 a row's MSISDN/GENDER/AGE are all crammed into one quoted CSV field (e.g.
-`"255746116585,M         ,39"`, produced by some upstream export bug) plus a
+`"255746000002,M         ,39"`, produced by some upstream export bug) plus a
 truncated final line with an unterminated quote. pandas' C parser hard-fails
 the entire file on both ("EOF inside string"); Python's `csv` module
 tolerates them row-by-row, which is exactly the "isolate/report invalid
@@ -68,7 +68,7 @@ def _extract_field(raw_row: list[str], index: int) -> str:
 
 def _unglue_field(value: str) -> str:
     """Legacy data quirk: some rows have MSISDN,GENDER,AGE crammed into one
-    quoted field (`"255746116585,M         ,39"`). If a field mapped to a
+    quoted field (`"255746000002,M         ,39"`). If a field mapped to a
     single canonical column itself contains commas, the real value is the
     part before the first comma - see module docstring."""
     return value.split(",")[0].strip() if "," in value else value

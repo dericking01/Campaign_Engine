@@ -23,7 +23,7 @@ def test_tolerates_glued_quoted_field_without_failing_the_whole_import() -> None
     chunks = list(stream_row_chunks(FIXTURE, MAPPING, chunk_size=100))
     rows = chunks[0]
     glued_row = rows[2]
-    assert glued_row.raw["msisdn"] == "255746116585"
+    assert glued_row.raw["msisdn"] == "255746000002"
     # GENDER/AGE were swallowed into the glued field upstream - empty, not a crash.
     assert glued_row.raw["gender"] == ""
     assert glued_row.raw["age"] == ""

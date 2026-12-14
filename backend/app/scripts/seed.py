@@ -26,7 +26,7 @@ logger = get_logger(component="seed")
 
 ADMIN_EMAIL = os.environ.get("SEED_ADMIN_EMAIL", "admin@afyacall.co.tz")
 ADMIN_PASSWORD = os.environ.get("SEED_ADMIN_PASSWORD", "ChangeMe123!")
-ADMIN_PHONE = os.environ.get("SEED_ADMIN_PHONE", "255743956595")
+ADMIN_PHONE = os.environ.get("SEED_ADMIN_PHONE", "255700000001")
 
 ZONES = ["SOUTH", "LAKE", "CENTRAL", "NORTHERN"]
 
