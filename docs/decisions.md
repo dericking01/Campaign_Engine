@@ -1680,3 +1680,64 @@ Decisions taken (evidence and rollback: `reports/campaign-engine/PHASE_1_*.md`):
   gateway configuration, legacy scripts, credential rotation, Next.js upgrade,
   Git history.
 
+
+## Revival Phase 2 — core engine reliability & performance (2026-12-15)
+
+Staging only; nothing deployed to production. Evidence:
+`reports/campaign-engine/PHASE_2_*.md`. Items marked *(approval)* are
+implemented as defaults that the business must confirm before production.
+
+- **Claim before send, outcome by claim token.** A submission is claimed
+  (`QUEUED → SUBMITTING`, committed) before the gateway call; the outcome is
+  a compare-and-set on `claim_token`, so a stale worker can never overwrite a
+  recovery decision. Chosen over row locks held across HTTP calls (pool
+  exhaustion, lock waits) and over send-then-record (duplicates on crash).
+- **Rate-limit slot after the claim, released if none comes.** Taking the
+  slot first wasted capacity whenever the claim lost a race; the claim is now
+  taken first and handed back to `QUEUED` (attempt not counted) when no slot is
+  granted in time. Redis down → fail closed, never send without a slot.
+- **Ambiguity is terminal.** Read timeouts, resets after the request was
+  written, unexpected responses and expired claims become
+  `FAILED_UNCONFIRMED` with conservative cooldown; never retried
+  automatically. A manual, audited retry path is *(approval)*, not built.
+- **Kannel 503 / not transmitted = retryable**, 4xx = permanent, as Kannel's
+  sendsms semantics define.
+- **Outbox for retries and recovery**; relay marks rows published only after
+  broker acknowledgement (`acks=all`, idempotent producer). Consumers commit
+  after processing; non-infrastructure failures go to `<topic>.dlq` after
+  bounded retries.
+- **Stranded-QUEUED detection by consumer watermark** rather than a fixed
+  age, so a long legitimate backlog is not republished as "lost".
+- **Rotation membership v2** replaces positional offsets (which skip or
+  repeat customers as the base changes). Final states: any SENT → CONTACTED,
+  else FAILED_UNCONFIRMED → AMBIGUOUS (treated as contacted), permanent
+  reject → FAILED, otherwise RELEASED.
+- **Upgrade back-fill (0014):** the old engine never wrote cooldown or
+  rotation history, so an upgraded system would re-message recent recipients.
+  0014 rebuilds both from existing SENT/FAILED_UNCONFIRMED messages (staff
+  copies and expired windows excluded). Found by the staging upgrade test
+  (40 re-contacts before, 0 after).
+- **Cooldown:** 7 days, category `GENERAL` when the campaign has none
+  *(approval)*; never shortened by an upsert (`GREATEST`); a run's own rows do
+  not suppress its other channels.
+- **Subscriber exclusion stays generic** (`AFYACALL_SUBSCRIBER`, any plan).
+  Per-product exclusion (P01/P02/P03) is available via the projection but is
+  not switched on *(approval)*.
+- **Projection freshness fails closed** at generation, start/resume and
+  dispatch; maximum age 48 h *(approval)*.
+- **Inactive zones** are skipped at generation and rejected at campaign
+  creation; zones can be created/edited/seeded from base data in the portal.
+- **Audience exclusion breakdown via hash anti-joins** (correlated probes took
+  1,080 s for a 10k audience; now ~22 s, ~32 s for 100k).
+- **Throughput:** dispatch is CPU-bound at ~85 TPS per Python process; SMS
+  needs 3 replicas to sustain 140 TPS (measured 137.6 TPS = 98.3 %). The
+  replica count for production is *(approval)*; TPS ceilings unchanged.
+- **Auth hardening:** Redis-backed throttles, OTP fails closed without Redis,
+  forwarded headers trusted only from `TRUSTED_PROXY_CIDRS` (production value
+  *(approval)*), logout and password change revoke sessions.
+- **Dependencies:** security patch/minor upgrades only (fastapi/starlette,
+  python-multipart, python-jose, next 14.2.35). Remaining advisories need
+  majors (Next 15.5+/16, starlette 1.x) *(approval)*; mitigated meanwhile by
+  disabling the Next image optimiser and blocking `/_next/image` in nginx.
+- **Benchmarks yield to production.** Staging shares the host; a headroom
+  guard pauses runs when production containers or the host exceed thresholds.

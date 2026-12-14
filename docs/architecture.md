@@ -235,9 +235,16 @@ queue instead.
   `UPLOADED` at file-arrival).
 - **Campaign**: `DRAFT → CONFIGURED → AUDIENCE_GENERATING → READY →
   SCHEDULED → RUNNING ⇄ PAUSED → COMPLETED`, terminal `CANCELLED`/`FAILED`.
-- **Message**: `CREATED → QUEUED → SUBMITTING → SENT`; failure path
-  `SUBMITTING → FAILED → RETRYING → (SENT | DEAD)`, plus
-  `FAILED_UNCONFIRMED` for ambiguous Kannel outcomes.
+- **Message** (Phase 2, enforced by a CHECK on every partition):
+  `CREATED → QUEUED | SUPPRESSED | CANCELLED`;
+  `QUEUED → SUBMITTING | SUPPRESSED | CANCELLED`;
+  `SUBMITTING → SENT | RETRYING | DEAD | FAILED_UNCONFIRMED` (or back to
+  `QUEUED` only when the claim is released before anything was sent);
+  `RETRYING → QUEUED` (run RUNNING only) `| CANCELLED`. Terminal: `SENT`,
+  `DEAD`, `FAILED_UNCONFIRMED`, `CANCELLED`, `SUPPRESSED`. `FAILED` is legacy
+  and no longer written. `SENT` means *accepted by Kannel*, not delivered;
+  `FAILED_UNCONFIRMED` (the gateway may have accepted it) is never retried
+  automatically. Details: "Revival Phase 2" below.
 
 ## Eligibility & rotation (set-based SQL, not Python loops)
 
@@ -249,12 +256,14 @@ legacy `not_in_base.py` anti-pattern — pulling all of
 a Python/pandas set and diffing in application memory — with an indexed
 anti-join pushed into Postgres.
 
-Rotation runs inside one transaction, guarded by the rotation lock: rank
-eligible members per zone by `row_number()`, select the slice past
-`rotation_state.last_offset` up to the zone quota, insert into
-`audience_members`, advance `last_offset` (wrapping to a new cycle when a
-zone's eligible pool is exhausted). A crash before commit just retries from
-the last committed offset — no double-select, no skip. This replaces the
+Rotation (Phase 2, "membership v2") no longer uses positional offsets —
+those shifted whenever the base or eligibility changed, silently skipping or
+repeating customers. `rotation_members` holds one row per (base, customer):
+zone, cycle and state (`RESERVED`/`CONTACTED`/`AMBIGUOUS`/`FAILED`/
+`RELEASED`). A zone's selection is the first *quota* eligible members in
+MSISDN order that are not consumed in the zone's current cycle and not
+reserved by an unfinished run, under a per-base transaction-scoped advisory
+lock with the primary key as the final guard. See "Revival Phase 2". This replaces the
 legacy `extract_msisdns.php` pattern of an operator hand-editing a
 `$start`/`$limit` constant each day (a comment in that script literally
 tracks rotation position via tribal knowledge: "ended at 240001").
@@ -623,3 +632,124 @@ clock (confirmed still-authenticated well past where the original,
 un-reset timeout would have fired), the warning reappears on its own new
 schedule, and full auto-logout still fires when truly ignored. See
 `docs/decisions.md` #75.
+
+## Revival Phase 2 (2026-12-15) — core engine reliability & performance
+
+Staging-verified; not deployed to production. Evidence and numbers:
+`reports/campaign-engine/PHASE_2_*.md`.
+
+### Dispatch (one submission attempt)
+
+1. **Prefilter** per run and batch (`eligibility_service.load_dispatch_candidates`,
+   partition-pruned): DND, subscriber exclusion, cooldown and run state are
+   re-checked immediately before submission. Ineligible messages become
+   `SUPPRESSED` with a reason and consume no rate-limit capacity.
+2. **Claim**: `QUEUED → SUBMITTING` compare-and-set with a fresh
+   `claim_token`, `claimed_at`, `claimed_by`, **committed** before anything
+   else. No transaction or row lock is held during the HTTP call.
+3. **Rate-limit slot** (after the claim, immediately before sending): shared
+   Redis GCRA reservation limiter (`app.redis.ratelimit`) with per-second
+   caps per channel (`channel_configs.tps_allocation`, the single source of
+   truth) and globally (`GLOBAL_TPS_LIMIT`), Redis server time, no burst. If
+   no slot comes within `DISPATCH_RATELIMIT_MAX_WAIT_SECONDS` or Redis is
+   unavailable (**fail closed**), the claim is released back to `QUEUED`.
+4. **Send** through a pooled keep-alive httpx client
+   (`app.gateways.kannel`), classified as:
+   accepted / accepted-queued → `SENT`; 400/401/403/404 → `DEAD`;
+   500/503 and not-transmitted (connect refused/timeout, pool timeout) →
+   `RETRYING` (bounded by `max_attempts`, exponential backoff);
+   read/write timeout, connection reset after sending, protocol errors,
+   unexpected status or body → `FAILED_UNCONFIRMED`.
+5. **Outcome** in its own idempotent transaction guarded by the claim token
+   (6 attempts): message status, `message_attempts` row, cooldown (on `SENT`
+   and conservatively on `FAILED_UNCONFIRMED`, never for staff copies). A
+   stale worker whose claim was already resolved by recovery only records a
+   `STALE_*` attempt row; it can never overwrite the decision.
+
+The dispatch worker consumes batches (200), runs submissions on a bounded
+pool (`DISPATCH_CONCURRENCY`, 8), commits Kafka offsets per partition only
+up to the first unresolved record and rewinds the rest; during backoff all
+partitions are paused so nothing is skipped. One Python process is
+CPU-bound at about 85 TPS; SMS needs 3 replicas for 140 TPS (measured; staging
+`scale: 3`).
+
+### Kafka and outbox
+
+Producer: `acks=all`, idempotence, delivery callbacks; `publish_batch`
+reports exactly which records were acknowledged. The outbox relay marks only
+acknowledged events published. All other consumers use
+`app.workers.runtime.ReliableConsumer`: commit after processing, revocation-aware,
+infrastructure errors retried indefinitely, other errors retried
+`max_attempts` times then copied to `<topic>.dlq` and skipped (no poison-pill
+blocking). Retries and recovery republishes go through the outbox as
+`dispatch.command` events.
+
+### Recovery (`worker-retry-scheduler`, `app.services.recovery_service`)
+
+Every 2 s: due `RETRYING` → `QUEUED` with the command written to the outbox in
+the same transaction (only for RUNNING runs; CAS prevents double retries).
+Every 30 s: expired `SUBMITTING` claims (`DISPATCH_CLAIM_EXPIRY_SECONDS`) →
+`FAILED_UNCONFIRMED` (`CLAIM_EXPIRED`) with conservative cooldown; stranded
+`QUEUED` messages are detected with a dispatch-topic offset watermark (every
+command published before time *t* has been consumed, so a `QUEUED` row older
+than *t* and the threshold lost its command — distinct from normal backlog)
+and republished; RUNNING runs are completed and finished runs finalised
+(rotation reservations, totals) once nothing is in flight.
+
+### Eligibility and freshness
+
+DND, subscriber exclusion and cooldown are enforced at audience generation,
+at run start, and before every submission. The subscriber projection
+(`customer_subscription_state`, per product, plan-code mapping
+P01 = IVR, P02 = SMS Tips, P03 = Doctor; generic `AFYACALL_SUBSCRIBER`
+remains the default exclusion) is refreshed atomically (REPEATABLE READ,
+set-based upsert) with `subscription_sync_status.last_success_at`. When it is
+older than `SUBSCRIPTION_PROJECTION_MAX_AGE_HOURS` the engine fails closed:
+generation → run `FAILED` with a reason; start/resume → 409; dispatch →
+run auto-paused. Cooldown defaults to 7 days per category (`GENERAL` when a
+campaign has none); a run's own cooldown rows do not suppress its other
+channels.
+
+### Rotation and audience snapshot
+
+`app.rotation.engine` (see "Eligibility & rotation"). Finalising a run:
+any `SENT` → `CONTACTED`; else any `FAILED_UNCONFIRMED` → `AMBIGUOUS`; else
+permanent reject → `FAILED`; otherwise `RELEASED` (selectable again).
+Temporarily ineligible customers are picked later in the same cycle. The
+audience snapshot's `exclusion_breakdown` gives per-zone non-overlapping
+counts (precedence DND > subscribed > cooldown > rotation-consumed), quota,
+selected, shortfall, cycle and timings; computed with hash anti-joins
+(seconds on a 4.25M-member zone). Inactive zones are skipped and recorded.
+
+### Run lifecycle
+
+No per-message `count(*)`: completion uses EXISTS probes, throttled per run.
+Zero-eligible and fully suppressed runs complete; pending retries and
+in-flight claims keep a run open; completion is idempotent and stores
+reconciled per-status totals in `campaign_runs.stats`. Stop works from
+READY/SCHEDULED/RUNNING/PAUSED.
+
+### Observability
+
+Every worker writes `worker:heartbeat:<type>:<host>` (60 s TTL);
+`python -m app.scripts.worker_health --check` is the container healthcheck.
+`GET /api/v1/system/metrics` returns per-channel/global TPS series,
+heartbeats, counters, gauges (Kafka lag, outbox age, retry backlog,
+in-flight claims), projection freshness and active-run progress.
+
+### Auth
+
+Redis fixed-window throttles (failed logins per identifier, logins per IP,
+OTP SMS per user, OTP verifications per IP, recovery per IP and identifier);
+OTP paths fail closed without Redis, password login falls back to an
+in-process limiter. Forwarded headers are trusted only from
+`TRUSTED_PROXY_CIDRS`. `POST /auth/logout` revokes the session; password
+change revokes other sessions, reset revokes all. Auth events are audited.
+
+### Migrations 0011–0014
+
+Additive, campaign schema only: claim columns and the new status CHECK
+(0011), cooldown provenance and per-product projection with sync status
+(0012), rotation membership (0013), and an upgrade back-fill of cooldown and
+rotation history from existing messages (0014).
+

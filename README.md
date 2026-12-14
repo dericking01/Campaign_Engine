@@ -38,8 +38,9 @@ host gateway) is a downstream target, never containerized here.
    bootstrap), `migrate` (Alembic creates `campaign.*`, then
    `app.scripts.bootstrap` creates the SUPER_ADMIN and the SMS/IVR/DOCTOR
    `channel_configs` rows; both idempotent), `backend-api`,
-   `frontend`, `nginx`, and 11 worker containers (Phase 1: stub loops that
-   prove connectivity + heartbeat; real logic lands Phase 2 onward).
+   `frontend`, `nginx`, and the worker containers (dispatch per channel,
+   outbox relay, retry/recovery scheduler, message events, analytics,
+   rotation, ingestion, …). Every worker has a heartbeat-based healthcheck.
 4. **Verify**:
    - `https://simba.afyacall.co.tz:5674/` — portal shell
    - `https://simba.afyacall.co.tz:5674/api/v1/health` — liveness
@@ -84,7 +85,28 @@ Portal: `http://127.0.0.1:5675` on the host (loopback only) — from a
 workstation: `ssh -L 5675:127.0.0.1:5675 <user>@<host>`.
 Full guide: `../reports/campaign-engine/PHASE_1_STAGING_ENVIRONMENT.md`.
 
+Phase 2 staging tooling:
+
+```bash
+deploy/staging/stagingctl.sh itest                 # integration tests against staging
+deploy/staging/stagingctl.sh hostpy <script.py>    # run a host script against staging DB/Redis
+python3 deploy/staging/bench/headroom.py <out.jsonl>        # production headroom guard (pauses runs)
+python3 deploy/staging/bench/sms_run.py <per_zone_quota> <label>  # SMS benchmark + reconciliation
+python3 deploy/staging/bench/combined_run.py <total> <label>     # SMS+IVR+Doctor at the global cap
+```
+
+Benchmarks share the host with production: always run them with the headroom
+guard. Results: `../reports/campaign-engine/PHASE_2_PERFORMANCE_BENCHMARK.md`.
+
 ## Operations
+
+- Health: `GET /api/v1/system/metrics` (TPS, lag, backlog, heartbeats,
+  projection freshness); per container
+  `python -m app.scripts.worker_health --check`.
+- Dispatch throughput is CPU-bound at ~85 TPS per process: SMS at 140 TPS
+  needs 3 `worker-dispatch-sms` replicas (staging uses `scale: 3`).
+- `FAILED_UNCONFIRMED` messages are never retried automatically — the gateway
+  may have accepted them.
 
 - Partition maintenance runs automatically in `worker-rotation`; manual:
   `docker compose exec worker-rotation python -m app.scripts.maintain_partitions [--dry-run|--check]`.
