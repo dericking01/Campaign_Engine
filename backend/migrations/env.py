@@ -68,6 +68,12 @@ def run_migrations_online() -> None:
     with connectable.connect() as connection:
         if context.get_x_argument(as_dictionary=True).get("allow_unversioned") != "1":
             _assert_not_unversioned_schema(connection)
+            # The guard's SELECTs autobegin a transaction (SQLAlchemy 2.x).
+            # Left open, context.begin_transaction() below treats it as an
+            # outer transaction and never commits, so every migration is
+            # silently rolled back on connection close (found in Phase 1:
+            # a fresh staging deploy logged 0001..0010 yet created nothing).
+            connection.commit()
         context.configure(
             connection=connection,
             target_metadata=target_metadata,
