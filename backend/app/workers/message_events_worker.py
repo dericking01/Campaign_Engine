@@ -1,30 +1,20 @@
-"""Consumes campaign.message-events (message.attempt_outcome, written by
-app.services.dispatch_service.process_dispatch_message on every dispatch
-attempt) and closes a real gap: nothing previously transitioned a run out
-of RUNNING once its dispatch naturally finished - it just sat there
-forever, even after every message reached a terminal status. On each
-terminal outcome, checks whether the whole run is now done
-(app.services.dispatch_service.check_and_complete_run) and, if so, flips
-it to COMPLETED and publishes to campaign.analytics.events - the trigger
-worker-analytics consumes to compute and cache that run's rollup (see
-app.analytics.rollup) once, rather than every dashboard view recomputing
-it from scratch.
+"""Consumes campaign.message-events and completes runs (RUNNING -> COMPLETED).
 
-Same at-least-once + idempotent-DB-CAS pattern as every other consumer in
-this codebase; same seek()-on-failure fix as app.workers.audience_worker
-(skipping a commit alone doesn't guarantee redelivery within a single
-running process - see docs/decisions.md #35).
+Phase 2 (D-7): completion detection no longer runs a count(*) per message
+event. Each event triggers at most one cheap EXISTS probe per run per
+settings.completion_check_min_interval_seconds (throttled in memory); the
+recovery loop (worker-retry-scheduler) additionally sweeps every RUNNING
+run periodically, so a run whose final event was throttled still
+completes. check_and_complete_run is an idempotent CAS.
 """
 
-import json
 import time
-
-from confluent_kafka import Consumer, TopicPartition
 
 from app.core.config import get_settings
 from app.core.db import SessionLocal
 from app.core.logging import configure_logging, get_logger
 from app.services.dispatch_service import check_and_complete_run
+from app.workers.runtime import ReliableConsumer, install_signal_handlers
 
 settings = get_settings()
 configure_logging(settings.environment)
@@ -33,60 +23,46 @@ logger = get_logger(component="worker", worker_type="message-events")
 TOPIC = "campaign.message-events"
 GROUP_ID = "message-events-workers"
 
-_TERMINAL_STATUSES = ("SENT", "DEAD", "FAILED_UNCONFIRMED")
+_TERMINAL_STATUSES = {"SENT", "DEAD", "FAILED_UNCONFIRMED", "SUPPRESSED", "CANCELLED"}
+_last_check: dict[int, float] = {}
 
 
-def handle_event(db, event: dict) -> None:
+def should_check(run_id: int, now: float | None = None) -> bool:
+    now = now or time.monotonic()
+    last = _last_check.get(run_id, 0.0)
+    if now - last < settings.completion_check_min_interval_seconds:
+        return False
+    _last_check[run_id] = now
+    if len(_last_check) > 10_000:
+        _last_check.clear()
+    return True
+
+
+def handle_event(event: dict, _msg=None) -> None:
     event_type = event.get("event_type")
     payload = event.get("payload", {})
-
-    if event_type != "message.attempt_outcome":
-        logger.debug("message_events.ignored_event_type", event_type=event_type)
+    if event_type not in ("message.attempt_outcome", "message.batch_outcome"):
         return
-
     if payload.get("status") not in _TERMINAL_STATUSES:
         return
-
-    completed = check_and_complete_run(db, payload["campaign_run_id"])
-    if completed:
-        logger.info("message_events.run_completed", campaign_run_id=payload["campaign_run_id"])
+    run_id = int(payload["campaign_run_id"])
+    if not should_check(run_id):
+        return
+    db = SessionLocal()
+    try:
+        if check_and_complete_run(db, run_id):
+            logger.info("message_events.run_completed", campaign_run_id=run_id)
+    except Exception:
+        db.rollback()
+        _last_check.pop(run_id, None)  # make the retry actually re-check
+        raise
+    finally:
+        db.close()
 
 
 def run() -> None:
-    consumer = Consumer(
-        {
-            "bootstrap.servers": settings.kafka_bootstrap_servers,
-            "group.id": GROUP_ID,
-            "auto.offset.reset": "earliest",
-            "enable.auto.commit": False,
-        }
-    )
-    consumer.subscribe([TOPIC])
-    logger.info("message_events_worker.start", topic=TOPIC)
-
-    try:
-        while True:
-            msg = consumer.poll(timeout=1.0)
-            if msg is None:
-                continue
-            if msg.error():
-                logger.error("message_events_worker.consume_error", error=str(msg.error()))
-                continue
-
-            event = json.loads(msg.value())
-            db = SessionLocal()
-            try:
-                handle_event(db, event)
-                consumer.commit(msg)
-            except Exception:
-                logger.exception("message_events_worker.handle_failed", kafka_event=event)
-                db.rollback()
-                consumer.seek(TopicPartition(msg.topic(), msg.partition(), msg.offset()))
-                time.sleep(2)
-            finally:
-                db.close()
-    finally:
-        consumer.close()
+    install_signal_handlers()
+    ReliableConsumer(worker_type="message-events", topics=[TOPIC], group_id=GROUP_ID, handler=handle_event).run()
 
 
 if __name__ == "__main__":
