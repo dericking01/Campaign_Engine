@@ -1,85 +1,126 @@
-"""Retry is DB-driven, not Kafka-native (see docs/architecture.md): this
-worker polls campaign.messages for rows in RETRYING whose next_attempt_at
-is due, atomically claims them back to QUEUED with one UPDATE...RETURNING
-(so two replicas of this worker - or a race with a manual /messages/{id}/
-retry - can never double-claim the same row: a claim only ever succeeds
-for a row still WHERE status='RETRYING'), and republishes them to their
-*original* channel's dispatch topic. No .retry topics exist.
+"""Retry scheduler + recovery loop (Phase 2 §6) - see app.services.recovery_service.
+
+Every POLL_INTERVAL_SECONDS: requeue due RETRYING messages (via the outbox).
+Every settings.recovery_interval_seconds: expire stale SUBMITTING claims,
+republish stranded QUEUED messages, complete/finalise runs, record gauges.
+
+Stranded-vs-backlog: a QUEUED message is normal backlog while its dispatch
+command is still waiting in Kafka. The DispatchWatermark below snapshots
+each dispatch topic's end offsets over time; once the dispatch consumer
+group's committed offsets have passed a snapshot taken at time t, every
+command published before t has been consumed - so a message that has been
+QUEUED since before t (and longer than the stranded threshold) lost its
+command. This works during multi-hour backlogs, not only when lag is zero.
 """
 
-import time
+from __future__ import annotations
 
-from sqlalchemy import text
+import time
+from datetime import datetime, timezone
+
+from confluent_kafka import Consumer, TopicPartition
 
 from app.core.config import get_settings
 from app.core.db import SessionLocal
 from app.core.logging import configure_logging, get_logger
-from app.kafka.producer import publish_batch
+from app.kafka.producer import close_producer
+from app.observability import metrics
+from app.services import recovery_service as rec
+from app.workers.runtime import Heartbeat, backoff_delay, install_signal_handlers, shutdown_requested, \
+    sleep_interruptible
 
 settings = get_settings()
 configure_logging(settings.environment)
 logger = get_logger(component="worker", worker_type="retry-scheduler")
 
-BATCH_SIZE = 500
-POLL_INTERVAL_SECONDS = 5.0
+POLL_INTERVAL_SECONDS = 2.0
+CHANNELS = ("SMS", "IVR", "DOCTOR")
 
 
-def claim_and_republish_due_batch(db) -> int:
-    rows = db.execute(
-        text("""
-            WITH due AS (
-                SELECT id, campaign_run_id FROM campaign.messages
-                WHERE status = 'RETRYING' AND next_attempt_at <= now()
-                ORDER BY next_attempt_at
-                LIMIT :limit
-                FOR UPDATE SKIP LOCKED
-            )
-            UPDATE campaign.messages m
-            SET status = 'QUEUED', updated_at = now()
-            FROM due
-            WHERE m.id = due.id AND m.campaign_run_id = due.campaign_run_id
-            RETURNING m.id, m.campaign_run_id, m.customer_msisdn, m.channel, m.message_body, m.sender_id
-        """),
-        {"limit": BATCH_SIZE},
-    ).all()
-    db.commit()
+class DispatchWatermark:
+    def __init__(self):
+        self.snapshots: dict[str, list[tuple[datetime, dict[int, int]]]] = {c: [] for c in CHANNELS}
+        self.admin = {
+            c: Consumer({
+                "bootstrap.servers": settings.kafka_bootstrap_servers,
+                "group.id": f"dispatch-{c.lower()}-workers",  # read-only: never subscribes or commits
+                "enable.auto.commit": False,
+            })
+            for c in CHANNELS
+        }
 
-    if not rows:
-        return 0
+    def _partitions(self, consumer, topic) -> list[int]:
+        md = consumer.list_topics(topic, timeout=10)
+        return sorted(md.topics[topic].partitions) if topic in md.topics else []
 
-    records = [
-        (
-            f"campaign.dispatch.{r.channel.lower()}",
-            r.customer_msisdn,
-            {
-                "message_id": r.id,
-                "campaign_run_id": r.campaign_run_id,
-                "customer_msisdn": r.customer_msisdn,
-                "channel": r.channel,
-                "text": r.message_body,
-                "sender_id": r.sender_id,
-            },
-        )
-        for r in rows
-    ]
-    publish_batch(records)
-    return len(rows)
+    def tick(self) -> dict[str, datetime]:
+        """Takes a snapshot per channel; returns {channel: t} for channels
+        where a consumed-through time is known."""
+        out: dict[str, datetime] = {}
+        now = datetime.now(timezone.utc)
+        for c, consumer in self.admin.items():
+            topic = f"campaign.dispatch.{c.lower()}"
+            parts = self._partitions(consumer, topic)
+            if not parts:
+                continue
+            highs = {p: consumer.get_watermark_offsets(TopicPartition(topic, p), timeout=10)[1] for p in parts}
+            committed = {tp.partition: tp.offset for tp in consumer.committed(
+                [TopicPartition(topic, p) for p in parts], timeout=10)}
+            lag = sum(max(0, highs[p] - max(committed.get(p, 0), 0)) for p in parts)
+            metrics.gauge(f"kafka:lag:dispatch-{c.lower()}", lag)
+            snaps = self.snapshots[c]
+            snaps.append((now, highs))
+            consumed_through = None
+            keep_from = 0
+            for i, (t, h) in enumerate(snaps):
+                if all(committed.get(p, -1) >= off or off == 0 for p, off in h.items()):
+                    consumed_through = t
+                    keep_from = i
+            self.snapshots[c] = snaps[keep_from:][-500:]
+            if consumed_through is not None:
+                out[c] = consumed_through
+        return out
 
 
 def run() -> None:
-    logger.info("retry_scheduler.start")
-    while True:
-        db = SessionLocal()
-        try:
-            n = claim_and_republish_due_batch(db)
-            if n:
-                logger.info("retry_scheduler.republished", count=n)
-        except Exception:
-            logger.exception("retry_scheduler.batch_failed")
-            db.rollback()
-        finally:
-            db.close()
-        time.sleep(POLL_INTERVAL_SECONDS)
+    install_signal_handlers()
+    hb = Heartbeat("retry-scheduler")
+    watermark = DispatchWatermark()
+    next_recovery = 0.0
+    failures = 0
+    logger.info("retry_scheduler.start", recovery_interval_s=settings.recovery_interval_seconds,
+                claim_expiry_s=settings.dispatch_claim_expiry_seconds,
+                stranded_threshold_s=settings.stranded_queued_threshold_seconds)
+    try:
+        while not shutdown_requested():
+            hb.beat()
+            db = SessionLocal()
+            try:
+                moved = rec.retry_due_messages(db)
+                if time.time() >= next_recovery:
+                    started = time.monotonic()
+                    expired = rec.expire_stale_claims(db)
+                    consumed = watermark.tick()
+                    stranded = rec.republish_stranded(db, consumed_before=consumed) if consumed else 0
+                    swept = rec.sweep_runs(db)
+                    gauges = rec.backlog_gauges(db)
+                    metrics.observe("recovery:pass", time.monotonic() - started)
+                    hb.beat(force=True, last_recovery_ts=int(time.time()), **gauges)
+                    if expired or stranded or swept["completed"] or swept["finalized"]:
+                        logger.info("recovery.pass", expired=expired, stranded=stranded, **swept)
+                    next_recovery = time.time() + settings.recovery_interval_seconds
+                failures = 0
+                sleep_interruptible(0.2 if moved else POLL_INTERVAL_SECONDS)
+            except Exception as exc:  # noqa: BLE001 - keep the loop alive; back off
+                failures += 1
+                db.rollback()
+                logger.exception("retry_scheduler.pass_failed", error_type=type(exc).__name__)
+                sleep_interruptible(backoff_delay(failures))
+            finally:
+                db.close()
+    finally:
+        close_producer()
+        logger.info("retry_scheduler.stopped")
 
 
 if __name__ == "__main__":
