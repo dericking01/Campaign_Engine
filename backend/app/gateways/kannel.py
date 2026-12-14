@@ -24,6 +24,7 @@ import httpx
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
+from app.core.redaction import mask_msisdn, redact_text
 
 settings = get_settings()
 logger = get_logger(component="kannel_gateway")
@@ -97,6 +98,11 @@ def send(*, to_msisdn: str, text: str, sender_id: str, timeout_seconds: float = 
             outcome=outcome, kannel_port=port, http_status=resp.status_code, response_body=resp.text[:500]
         )
     except httpx.HTTPError as exc:
-        logger.warning("kannel.request_failed", port=port, to_msisdn=to_msisdn, error=str(exc))
+        # httpx exception text can embed the request URL, i.e. the Kannel
+        # credentials and the recipient - redact before logging/persisting.
+        error_text = redact_text(f"{type(exc).__name__}: {exc}")
+        logger.warning(
+            "kannel.request_failed", port=port, to_msisdn=mask_msisdn(to_msisdn), error=error_text
+        )
         outcome = classify(None, None, exc)
-        return KannelResult(outcome=outcome, kannel_port=port, http_status=None, response_body=str(exc)[:500])
+        return KannelResult(outcome=outcome, kannel_port=port, http_status=None, response_body=error_text[:500])

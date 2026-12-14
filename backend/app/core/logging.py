@@ -3,6 +3,8 @@ import sys
 
 import structlog
 
+from app.core.redaction import redaction_processor
+
 
 def configure_logging(environment: str) -> None:
     """Structured, JSON-in-production logging with correlation-id support.
@@ -16,6 +18,12 @@ def configure_logging(environment: str) -> None:
         structlog.processors.add_log_level,
         structlog.processors.TimeStamper(fmt="iso"),
         structlog.processors.StackInfoRenderer(),
+        # Render exc_info into an "exception" string so logger.exception()
+        # actually carries the traceback (previously silently dropped).
+        structlog.processors.format_exc_info,
+        # Last before rendering: strip credentials and mask MSISDNs from
+        # every value, including the traceback text produced above.
+        redaction_processor,
     ]
 
     if environment == "development":
