@@ -1,6 +1,7 @@
 from datetime import datetime
 
 from sqlalchemy import BigInteger, Integer, String, func
+from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, TimestampMixin
@@ -25,6 +26,12 @@ class Message(Base, TimestampMixin):
     next_attempt_at: Mapped[datetime | None]
     message_body: Mapped[str | None] = mapped_column(String)
     sender_id: Mapped[str | None] = mapped_column(String)
+    claim_token: Mapped[str | None] = mapped_column(UUID(as_uuid=False))
+    claimed_at: Mapped[datetime | None]
+    claimed_by: Mapped[str | None] = mapped_column(String)
+    last_outcome: Mapped[str | None] = mapped_column(String)
+    last_error: Mapped[str | None] = mapped_column(String)
+    suppression_reason: Mapped[str | None] = mapped_column(String)
     """Resolved once at queue time (campaign override, else the channel's
     default) and carried through Kafka on every publish/republish, so the
     dispatch/retry hot path never needs a channel_configs lookup."""
@@ -47,3 +54,7 @@ class MessageAttempt(Base):
     http_status: Mapped[int | None] = mapped_column(Integer)
     kannel_response_body: Mapped[str | None] = mapped_column(String)
     outcome: Mapped[str | None] = mapped_column(String)
+    claim_token: Mapped[str | None] = mapped_column(UUID(as_uuid=False))
+    worker_id: Mapped[str | None] = mapped_column(String)
+    outcome_detail: Mapped[str | None] = mapped_column(String)
+    latency_ms: Mapped[int | None] = mapped_column(Integer)

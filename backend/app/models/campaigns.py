@@ -70,6 +70,9 @@ class CampaignRun(Base, TimestampMixin):
     paused_at: Mapped[datetime | None]
     completed_at: Mapped[datetime | None]
     stats: Mapped[dict | None] = mapped_column(JSONB)
+    status_reason: Mapped[str | None] = mapped_column(String)
+    dispatch_published_at: Mapped[datetime | None]
+    finalized_at: Mapped[datetime | None]
 
 
 class Schedule(Base, TimestampMixin):
