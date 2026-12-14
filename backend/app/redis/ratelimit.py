@@ -1,139 +1,190 @@
-"""GCRA (leaky-bucket via theoretical-arrival-time) rate limiter enforcing
-the hard global 200 TPS ceiling plus each channel's sub-allocation - see
-docs/architecture.md Redis section. This replaces the legacy scripts'
-uncoordinated self-throttling (each of smsmaster.php/ivrmaster.php/
-drmaster.php independently tried to hit its own target TPS with no
-awareness of the others, so the combined load could exceed what the real
-SMSC could sustain).
+"""Shared, atomic, fail-closed dispatch rate limiter (Phase 2 §11).
 
-One atomic Lua script checks the channel limiter and the global limiter
-together and only commits state to either if BOTH would pass - avoids the
-bug of consuming a global token, then discovering the channel is exhausted
-(or vice versa) with no way to "give back" the wrongly-consumed token.
+One Lua script in the single shared Redis enforces, per dispatch attempt:
 
-A single float TAT (theoretical arrival time) per limiter key is
-self-correcting after a Redis restart or a lost/expired key: an absent key
-is treated as "start now", not as "quota already gone" - worst case is a
-brief burst right after a restart, never a permanent wedge. This is a
-deliberate, documented trade-off (see docs/decisions.md), not an oversight.
+1. **Per-channel pacing** - a reservation-style GCRA: each call reserves
+   the next free slot ``slot = max(now, TAT)`` and advances
+   ``TAT = slot + 1/rate``. The caller sleeps until its slot, then sends.
+   Because TAT advances from the previous *slot* (not from "now"), timing
+   jitter of the caller never loses capacity - the defect of the previous
+   check-then-poll design, which also quantised to 20 ms polls and so
+   capped a sequential worker far below its allocation.
+2. **Strict per-second caps** - the number of slots reserved inside any
+   wall-clock second is capped at the channel rate and, across all
+   channels, at the global ceiling (keys ``...:sec:<epoch>``). This is the
+   "no burst" guarantee: there is no burst allowance at all, even after
+   an idle period or a Redis restart (an absent TAT means "next slot is
+   now", never "a bucket full of tokens").
+
+Time comes from Redis ``TIME`` inside the script, so every worker on every
+host shares one clock - client clock skew cannot loosen the limit.
+
+Fail-closed: any Redis error raises RateLimiterUnavailable. Callers must
+not dispatch without a reserved slot (dispatch workers back off and retry
+- see app.services.dispatch_service).
+
+Limits have ONE authoritative source each (Phase 2, no DB/env conflict):
+channel allocations come from ``campaign.channel_configs.tps_allocation``
+(refreshed every LIMITS_REFRESH_SECONDS); the global ceiling is
+``settings.global_tps_limit`` (env GLOBAL_TPS_LIMIT, the hard safety
+ceiling). If the channel allocations ever sum above the global ceiling,
+the per-second global cap still holds the combined rate to the ceiling.
+
+Keys are built inside the script (per-second counters), which is fine for
+the single Redis instance this system uses (not Redis Cluster-safe).
 """
 
-import time
+from __future__ import annotations
 
-import redis
+import threading
+import time
+from dataclasses import dataclass
+
+from sqlalchemy import text
 
 from app.core.config import get_settings
+from app.core.logging import get_logger
+from app.redis.client import get_redis
 
 settings = get_settings()
+logger = get_logger(component="ratelimit")
 
-_KEY_TTL_SECONDS = 30  # self-expires when idle; never the source of truth
+KEY_PREFIX = "campaign:ratelimit"
+KEY_TTL_SECONDS = 30
+MAX_AHEAD_SECONDS = 2.0  # never reserve a slot further than this in the future
+LIMITS_REFRESH_SECONDS = 30.0
 
-_GCRA_SCRIPT = """
-local function check(key, rate, burst, now)
-    local emission_interval = 1.0 / rate
-    local burst_offset = emission_interval * burst
-    local tat = tonumber(redis.call('GET', key))
-    if tat == nil then
-        tat = now
-    end
-    tat = math.max(tat, now)
-    local allow_at = tat - burst_offset
-    if now >= allow_at then
-        return tostring(tat + emission_interval)
-    else
-        return nil
-    end
+_RESERVE_SCRIPT = """
+local t = redis.call('TIME')
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local rate_c = tonumber(ARGV[1])
+local rate_g = tonumber(ARGV[2])
+local max_ahead = tonumber(ARGV[3])
+local ttl = tonumber(ARGV[4])
+local interval = 1.0 / rate_c
+local tat = tonumber(redis.call('GET', KEYS[1]) or '0')
+local slot = math.max(now, tat)
+for i = 1, 4 do
+  if slot - now > max_ahead then
+    return {0, tostring(slot - now - max_ahead)}
+  end
+  local sec = math.floor(slot)
+  local ck = KEYS[2] .. sec
+  local gk = KEYS[3] .. sec
+  local cc = tonumber(redis.call('GET', ck) or '0')
+  local gc = tonumber(redis.call('GET', gk) or '0')
+  if cc < rate_c and gc < rate_g then
+    redis.call('INCR', ck)
+    redis.call('EXPIRE', ck, ttl)
+    redis.call('INCR', gk)
+    redis.call('EXPIRE', gk, ttl)
+    redis.call('SET', KEYS[1], tostring(slot + interval), 'EX', ttl)
+    return {1, tostring(slot - now)}
+  end
+  slot = sec + 1
 end
-
-local now = tonumber(ARGV[5])
-local ttl = tonumber(ARGV[6])
-
-local new_channel_tat = check(KEYS[1], tonumber(ARGV[1]), tonumber(ARGV[2]), now)
-if new_channel_tat == nil then
-    return 0
-end
-
-local new_global_tat = check(KEYS[2], tonumber(ARGV[3]), tonumber(ARGV[4]), now)
-if new_global_tat == nil then
-    return 0
-end
-
-redis.call('SET', KEYS[1], new_channel_tat, 'EX', ttl)
-redis.call('SET', KEYS[2], new_global_tat, 'EX', ttl)
-return 1
+return {0, '0.05'}
 """
 
-_CHANNEL_TPS = {
-    "SMS": settings.sms_tps_allocation,
-    "IVR": settings.ivr_tps_allocation,
-    "DOCTOR": settings.doctor_tps_allocation,
-}
 
-_client: redis.Redis | None = None
+class RateLimiterUnavailable(RuntimeError):
+    """Redis (or the limits source) is unavailable - dispatch must not proceed."""
+
+
+@dataclass(frozen=True)
+class Limits:
+    channel: dict[str, float]
+    global_tps: float
+    loaded_at: float
+
+
+_limits: Limits | None = None
+_limits_lock = threading.Lock()
 _script_sha: str | None = None
 
 
-def _get_client() -> redis.Redis:
-    global _client, _script_sha
-    if _client is None:
-        _client = redis.Redis(host=settings.redis_host, port=settings.redis_port, db=settings.redis_db)
-        _script_sha = _client.script_load(_GCRA_SCRIPT)
-    return _client
+def load_limits_from_db(conn) -> dict[str, float]:
+    rows = conn.execute(
+        text("SELECT channel, tps_allocation FROM campaign.channel_configs WHERE is_active")
+    ).all()
+    return {r.channel: float(r.tps_allocation) for r in rows}
 
 
-def try_acquire(channel: str) -> bool:
-    """Non-blocking: returns True iff both the channel sub-allocation and
-    the global 200 TPS ceiling have room for one more dispatch attempt
-    right now. Burst capacity is deliberately 0 (strict pacing, one
-    request per 1/rate-second slot, no allowance beyond that) - this is
-    the single most important knob in this file, so the reasoning is
-    worth spelling out:
+def get_limits(force: bool = False) -> Limits:
+    global _limits
+    with _limits_lock:
+        if not force and _limits is not None and time.time() - _limits.loaded_at < LIMITS_REFRESH_SECONDS:
+            return _limits
+        try:
+            from app.core.db import engine
 
-    GCRA's standard convention of burst == rate (capacity == rate,
-    refill == rate/sec) was tried first and measured live: on a cold key
-    it let a full extra second's worth of requests through immediately
-    (a one-time "bucket starts full" allowance), and because that excess
-    only amortizes away as the measurement window -> infinity, a 5-second
-    continuous hammer still ran at 169/s against a 140/s configured rate
-    (real measurement, not a calculation) - i.e. for any campaign run of
-    realistic duration, "burst == rate" does NOT converge to the
-    configured ceiling, it just moves the overshoot around. Since this
-    ceiling exists specifically to never again exceed what the real SMSC
-    can sustain (see docs/decisions.md - the whole reason this rewrite
-    exists), a ceiling that can run 20%+ hot for the entire duration of a
-    run is not a hard ceiling. Burst=0 trades that away for strict,
-    unconditional pacing: every dispatch attempt, including the very
-    first one after an idle period, waits its exact turn.
-    """
-    client = _get_client()
-    channel_rate = _CHANNEL_TPS[channel]
-    now = time.time()
-    result = client.evalsha(
-        _script_sha,
-        2,
-        f"campaign:ratelimit:channel:{channel.lower()}:tat",
-        "campaign:ratelimit:global:tat",
-        channel_rate,
-        0,
-        settings.global_tps_limit,
-        0,
-        now,
-        _KEY_TTL_SECONDS,
-    )
-    return bool(result)
+            with engine.connect() as conn:
+                channel = load_limits_from_db(conn)
+        except Exception as exc:
+            if _limits is not None:
+                # Keep enforcing the last known limits rather than failing open or
+                # stopping dispatch because of a momentary DB hiccup.
+                logger.warning("ratelimit.limits_refresh_failed", error=type(exc).__name__)
+                return _limits
+            raise RateLimiterUnavailable(f"cannot load channel limits: {type(exc).__name__}") from exc
+        total = sum(channel.values())
+        if total > settings.global_tps_limit:
+            logger.error("ratelimit.allocations_exceed_global", allocations=channel, global_tps=settings.global_tps_limit)
+        _limits = Limits(channel=channel, global_tps=float(settings.global_tps_limit), loaded_at=time.time())
+        return _limits
+
+
+def set_limits_for_tests(channel: dict[str, float], global_tps: float) -> None:
+    global _limits
+    _limits = Limits(channel=channel, global_tps=global_tps, loaded_at=float("inf"))
+
+
+def _keys(channel: str) -> list[str]:
+    c = channel.lower()
+    return [f"{KEY_PREFIX}:channel:{c}:tat", f"{KEY_PREFIX}:channel:{c}:sec:", f"{KEY_PREFIX}:global:sec:"]
+
+
+def reserve(channel: str) -> tuple[bool, float]:
+    """One atomic reservation attempt. Returns (reserved, seconds): when
+    reserved, seconds = how long to wait until the reserved slot; when not,
+    seconds = suggested wait before trying again."""
+    global _script_sha
+    limits = get_limits()
+    rate = limits.channel.get(channel)
+    if not rate:
+        raise RateLimiterUnavailable(f"no active TPS allocation for channel {channel}")
+    r = get_redis()
+    args = [rate, limits.global_tps, MAX_AHEAD_SECONDS, KEY_TTL_SECONDS]
+    try:
+        if _script_sha is None:
+            _script_sha = r.script_load(_RESERVE_SCRIPT)
+        try:
+            ok, secs = r.evalsha(_script_sha, 3, *_keys(channel), *args)
+        except Exception as exc:  # NOSCRIPT after a Redis restart
+            if "NOSCRIPT" not in str(exc):
+                raise
+            _script_sha = r.script_load(_RESERVE_SCRIPT)
+            ok, secs = r.evalsha(_script_sha, 3, *_keys(channel), *args)
+    except RateLimiterUnavailable:
+        raise
+    except Exception as exc:
+        raise RateLimiterUnavailable(f"redis unavailable: {type(exc).__name__}") from exc
+    return bool(int(ok)), float(secs)
 
 
 def acquire_blocking(channel: str, max_wait_seconds: float = 5.0) -> bool:
-    """Polls try_acquire with a short sleep until a slot opens or
-    max_wait_seconds elapses. Used by dispatch workers so a momentary
-    ceiling-saturation doesn't fail the message outright - it just waits
-    its turn, same as a customer's SMS waiting in any rate-limited queue.
-    Returns False if no slot opened within the deadline (caller should
-    treat this as transient and retry later via the normal RETRYING path,
-    not as a delivery failure)."""
-    deadline = time.time() + max_wait_seconds
-    while time.time() < deadline:
-        if try_acquire(channel):
+    """Reserves a slot and sleeps until it. Returns False if no slot could
+    be reserved within max_wait_seconds (caller leaves the message
+    unclaimed and retries). Raises RateLimiterUnavailable when Redis is
+    down - the caller must fail closed."""
+    deadline = time.monotonic() + max_wait_seconds
+    while True:
+        reserved, secs = reserve(channel)
+        if reserved:
+            if secs > 0:
+                time.sleep(secs)
             return True
-        time.sleep(0.02)
-    return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(max(secs, 0.001), remaining))
