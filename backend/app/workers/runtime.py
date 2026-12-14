@@ -1,0 +1,307 @@
+"""Shared worker runtime (Phase 2): graceful shutdown, heartbeats, error
+classification and a reliable Kafka consumer loop.
+
+ReliableConsumer fixes D-3/D-10 for every consumer:
+
+* an offset is committed only after its record was durably processed (or
+  deliberately dead-lettered) - a later success never commits past an
+  earlier unresolved record, because records are processed strictly in
+  order per partition and a failing record blocks its partition (not the
+  whole consumer) until it is resolved;
+* infrastructure failures (DB/Redis/Kafka down) are retried indefinitely
+  with capped exponential backoff - an outage must not dead-letter good
+  work;
+* any other failure is retried a bounded number of times, then the record
+  is copied to the topic's DLQ (with error metadata) and skipped, so one
+  poison pill can no longer block a partition forever;
+* while backing off, the consumer keeps calling poll() on paused
+  partitions so it stays in the group (max.poll.interval.ms), and a
+  rebalance that revokes the partition abandons the retry (the new owner
+  re-processes from the last committed offset).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import signal
+import socket
+import threading
+import time
+from collections.abc import Callable
+
+from confluent_kafka import Consumer, KafkaException, TopicPartition
+
+from app.core.config import get_settings
+from app.core.logging import get_logger
+from app.kafka.producer import PublishError, publish
+from app.observability import metrics
+from app.redis.client import get_redis
+
+settings = get_settings()
+logger = get_logger(component="worker_runtime")
+
+_shutdown = threading.Event()
+
+
+def install_signal_handlers() -> None:
+    def _handler(signum, _frame):
+        logger.info("worker.shutdown_requested", signal=signum)
+        _shutdown.set()
+
+    signal.signal(signal.SIGTERM, _handler)
+    signal.signal(signal.SIGINT, _handler)
+
+
+def shutdown_requested() -> bool:
+    return _shutdown.is_set()
+
+
+def request_shutdown() -> None:
+    _shutdown.set()
+
+
+def sleep_interruptible(seconds: float) -> None:
+    _shutdown.wait(max(0.0, seconds))
+
+
+def backoff_delay(attempt: int, *, base: float = 1.0, cap: float = 30.0) -> float:
+    """Capped exponential backoff with +-20% jitter; attempt starts at 1."""
+    d = min(cap, base * (2 ** max(0, attempt - 1)))
+    return d * random.uniform(0.8, 1.2)
+
+
+def is_infrastructure_error(exc: BaseException) -> bool:
+    """True for failures of a dependency (DB/Redis/Kafka) rather than of the
+    record being processed - those are retried indefinitely, never DLQ'd."""
+    import redis as _redis
+    from sqlalchemy.exc import DBAPIError, OperationalError, InterfaceError, TimeoutError as SATimeout
+
+    from app.redis.locks import LockNotAcquired
+    from app.redis.ratelimit import RateLimiterUnavailable
+
+    if isinstance(exc, (OperationalError, InterfaceError, SATimeout, _redis.RedisError, KafkaException,
+                        PublishError, RateLimiterUnavailable, LockNotAcquired, ConnectionError, TimeoutError)):
+        return True
+    if isinstance(exc, DBAPIError) and exc.connection_invalidated:
+        return True
+    return False
+
+
+class Heartbeat:
+    """worker:heartbeat:<type>:<host> = JSON {ts, ...} with a 60s TTL, written
+    at most every ``every`` seconds. Read by app.scripts.worker_health
+    (container healthchecks) and the /system/metrics endpoint."""
+
+    def __init__(self, worker_type: str, every: float = 10.0):
+        self.worker_type = worker_type
+        self.host = socket.gethostname()
+        self.every = every
+        self._last = 0.0
+        self.extra: dict = {}
+
+    @property
+    def key(self) -> str:
+        return f"worker:heartbeat:{self.worker_type}:{self.host}"
+
+    def beat(self, force: bool = False, **extra) -> None:
+        self.extra.update(extra)
+        if not force and time.time() - self._last < self.every:
+            return
+        self._last = time.time()
+        try:
+            get_redis().set(self.key, json.dumps({"ts": int(time.time()), "pid": os.getpid(), **self.extra}), ex=60)
+        except Exception:  # noqa: BLE001 - a missed beat is visible to the healthcheck
+            logger.warning("worker.heartbeat_failed", worker_type=self.worker_type)
+
+
+class RevokedDuringRetry(Exception):
+    pass
+
+
+class ReliableConsumer:
+    """Single-threaded consume -> handle -> commit loop with the guarantees
+    described in the module docstring. ``handler(event_dict, msg)`` must be
+    idempotent (at-least-once delivery)."""
+
+    def __init__(
+        self,
+        *,
+        worker_type: str,
+        topics: list[str],
+        group_id: str,
+        handler: Callable[[dict, object], None],
+        max_attempts: int = 5,
+        dlq_topic_for: Callable[[str], str] | None = None,
+        max_poll_interval_ms: int = 300_000,
+        extra_config: dict | None = None,
+    ):
+        self.worker_type = worker_type
+        self.topics = topics
+        self.group_id = group_id
+        self.handler = handler
+        self.max_attempts = max_attempts
+        self.dlq_topic_for = dlq_topic_for or (lambda t: f"{t}.dlq")
+        self.hb = Heartbeat(worker_type)
+        self._revoked: set[tuple[str, int]] = set()
+        conf = {
+            "bootstrap.servers": settings.kafka_bootstrap_servers,
+            "group.id": group_id,
+            "auto.offset.reset": "earliest",
+            "enable.auto.commit": False,
+            "max.poll.interval.ms": max_poll_interval_ms,
+            "session.timeout.ms": 45_000,
+        }
+        conf.update(extra_config or {})
+        self.consumer = Consumer(conf)
+
+    # -- rebalance --------------------------------------------------------
+    def _on_assign(self, consumer, partitions):
+        logger.info("consumer.assigned", worker_type=self.worker_type,
+                    partitions=[f"{p.topic}[{p.partition}]" for p in partitions])
+        for p in partitions:
+            self._revoked.discard((p.topic, p.partition))
+
+    def _on_revoke(self, consumer, partitions):
+        logger.info("consumer.revoked", worker_type=self.worker_type,
+                    partitions=[f"{p.topic}[{p.partition}]" for p in partitions])
+        for p in partitions:
+            self._revoked.add((p.topic, p.partition))
+
+    # -- helpers ----------------------------------------------------------
+    def _wait(self, msg, seconds: float) -> None:
+        """Back off without leaving the group: pause the record's partition
+        and keep polling (which serves rebalance callbacks)."""
+        key = (msg.topic(), msg.partition())
+        if key in self._revoked:
+            raise RevokedDuringRetry()
+        tp = TopicPartition(msg.topic(), msg.partition())
+        self.consumer.pause([tp])
+        deadline = time.time() + seconds
+        try:
+            while time.time() < deadline and not shutdown_requested():
+                self.hb.beat()
+                extra = self.consumer.poll(min(1.0, max(0.05, deadline - time.time())))
+                if extra is not None and not extra.error():
+                    # Another (unpaused) partition delivered while we wait: rewind it so
+                    # it is consumed again in order after this record resolves.
+                    self.consumer.seek(TopicPartition(extra.topic(), extra.partition(), extra.offset()))
+                if key in self._revoked:
+                    raise RevokedDuringRetry()
+            if key in self._revoked:
+                raise RevokedDuringRetry()
+        finally:
+            if (msg.topic(), msg.partition()) not in self._revoked:
+                try:
+                    self.consumer.resume([tp])
+                except KafkaException:
+                    pass
+
+    def _dead_letter(self, msg, event, exc: BaseException, attempts: int) -> None:
+        dlq = self.dlq_topic_for(msg.topic())
+        envelope = {
+            "source_topic": msg.topic(),
+            "source_partition": msg.partition(),
+            "source_offset": msg.offset(),
+            "consumer_group": self.group_id,
+            "error_type": type(exc).__name__,
+            "error": str(exc)[:500],
+            "attempts": attempts,
+            "dead_lettered_at": int(time.time()),
+            "event": event,
+        }
+        key = (msg.key() or b"").decode("utf-8", "replace") or "none"
+        publish(dlq, key, envelope)  # raises PublishError -> treated as infrastructure, retried
+        metrics.incr(f"consumer:{self.worker_type}:dead_lettered")
+        logger.error("consumer.dead_lettered", worker_type=self.worker_type, topic=msg.topic(),
+                     partition=msg.partition(), offset=msg.offset(), dlq=dlq, error_type=type(exc).__name__)
+
+    def _process(self, msg) -> bool:
+        """Processes one record until resolved. Returns False if the
+        partition was revoked mid-retry (record left uncommitted)."""
+        try:
+            event = json.loads(msg.value())
+        except (ValueError, TypeError) as exc:
+            event = {"raw": (msg.value() or b"")[:2000].decode("utf-8", "replace")}
+            self._resolve_poison(msg, event, exc, 1)
+            return True
+
+        attempt = 0
+        infra_attempt = 0
+        while not shutdown_requested():
+            attempt += 1
+            try:
+                self.handler(event, msg)
+                return True
+            except RevokedDuringRetry:
+                raise
+            except Exception as exc:  # noqa: BLE001 - classified below
+                if is_infrastructure_error(exc):
+                    infra_attempt += 1
+                    attempt -= 1  # outages don't count towards the poison budget
+                    delay = backoff_delay(infra_attempt, cap=30.0)
+                    metrics.incr(f"consumer:{self.worker_type}:infra_retries")
+                    logger.warning("consumer.infrastructure_error", worker_type=self.worker_type,
+                                   error_type=type(exc).__name__, error=str(exc)[:300], retry_in_s=round(delay, 1))
+                elif attempt >= self.max_attempts:
+                    self._resolve_poison(msg, event, exc, attempt)
+                    return True
+                else:
+                    delay = backoff_delay(attempt, base=1.0, cap=15.0)
+                    metrics.incr(f"consumer:{self.worker_type}:retries")
+                    logger.warning("consumer.handler_failed", worker_type=self.worker_type, attempt=attempt,
+                                   error_type=type(exc).__name__, error=str(exc)[:300], retry_in_s=round(delay, 1))
+                try:
+                    self._wait(msg, delay)
+                except RevokedDuringRetry:
+                    logger.info("consumer.retry_abandoned_revoked", topic=msg.topic(), partition=msg.partition())
+                    return False
+        return False
+
+    def _resolve_poison(self, msg, event, exc, attempts) -> None:
+        n = 0
+        while not shutdown_requested():
+            n += 1
+            try:
+                self._dead_letter(msg, event, exc, attempts)
+                return
+            except Exception as dlq_exc:  # noqa: BLE001 - DLQ unavailable = infrastructure
+                logger.error("consumer.dlq_publish_failed", error=str(dlq_exc)[:200])
+                self._wait(msg, backoff_delay(n))
+
+    def _commit(self, msg) -> None:
+        while True:
+            try:
+                self.consumer.commit(message=msg, asynchronous=False)
+                return
+            except KafkaException as exc:
+                # Rebalance in progress / coordinator moved: the record will be
+                # redelivered to whoever owns the partition - handlers are idempotent.
+                logger.warning("consumer.commit_failed", error=str(exc)[:200])
+                return
+
+    def run(self, on_idle: Callable[[], None] | None = None) -> None:
+        self.consumer.subscribe(self.topics, on_assign=self._on_assign, on_revoke=self._on_revoke)
+        logger.info("consumer.start", worker_type=self.worker_type, topics=self.topics, group=self.group_id)
+        try:
+            while not shutdown_requested():
+                self.hb.beat()
+                msg = self.consumer.poll(1.0)
+                if msg is None:
+                    if on_idle:
+                        on_idle()
+                    continue
+                if msg.error():
+                    logger.error("consumer.consume_error", worker_type=self.worker_type, error=str(msg.error()))
+                    continue
+                if self._process(msg):
+                    self._commit(msg)
+                if on_idle:
+                    on_idle()
+        finally:
+            try:
+                self.consumer.close()  # commits nothing implicitly (auto-commit off); leaves group cleanly
+            except Exception:  # noqa: BLE001
+                pass
+            logger.info("consumer.stopped", worker_type=self.worker_type)
