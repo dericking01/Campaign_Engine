@@ -25,7 +25,7 @@ GROUP_ID = "analytics-workers"
 
 
 def handle_event(event: dict, _msg=None) -> None:
-    if event.get("event_type") != "run.completed":
+    if event.get("event_type") not in ("run.completed", "analytics.recompute_requested"):
         return
     db = SessionLocal()
     try:

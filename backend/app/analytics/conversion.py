@@ -39,3 +39,25 @@ def compute_subscription_conversion(db: Session, msisdns: list[str], product_cod
         "conversion_rate": (subscribed_count / audience_size) if audience_size else None,
         "product_code": product_code,
     }
+
+
+def compute_run_conversion(db: Session, campaign_run_id: int, product_code: str) -> dict:
+    """Same metric for a run's eligible audience, joined in SQL (Phase 2
+    §12) instead of binding every audience MSISDN as an array parameter."""
+    row = db.execute(
+        text("""
+            SELECT count(*) AS audience,
+                   count(s.customer_msisdn) AS subscribed
+            FROM campaign.audience_members am
+            LEFT JOIN campaign.customer_subscription_state s
+              ON s.customer_msisdn = am.customer_msisdn AND s.product_code = :product_code AND s.is_subscribed
+            WHERE am.campaign_run_id = :id AND am.eligible
+        """),
+        {"id": campaign_run_id, "product_code": product_code},
+    ).one()
+    return {
+        "audience_size": row.audience,
+        "subscribed_count": row.subscribed,
+        "conversion_rate": (row.subscribed / row.audience) if row.audience else None,
+        "product_code": product_code,
+    }

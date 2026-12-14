@@ -1,15 +1,17 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
-from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.analytics.conversion import compute_subscription_conversion
+from app.analytics.conversion import compute_run_conversion
 from app.analytics.rollup import compute_and_store_rollup
 from app.core.db import get_db
-from app.core.deps import require_action
+from app.core.deps import get_current_user, require_action
 from app.core.permissions import Action
 from app.models.analytics import AnalyticsRollup
 from app.models.campaigns import CampaignRun
+from app.models.user import User
+from app.services.audit import write_audit_log
+from app.services.outbox import write_event
 
 router = APIRouter(prefix="/analytics", tags=["analytics"])
 
@@ -77,14 +79,7 @@ def run_conversion(run_id: int, product_code: str, db: Session = Depends(get_db)
     if db.get(CampaignRun, run_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "campaign run not found")
 
-    msisdns = [
-        r[0]
-        for r in db.execute(
-            text("SELECT customer_msisdn FROM campaign.audience_members WHERE campaign_run_id = :id AND eligible"),
-            {"id": run_id},
-        ).all()
-    ]
-    return compute_subscription_conversion(db, msisdns, product_code)
+    return compute_run_conversion(db, run_id, product_code)
 
 
 class CampaignSummaryOut(BaseModel):
@@ -144,3 +139,37 @@ def campaign_summary(campaign_id: int, db: Session = Depends(get_db)) -> dict:
         "avg_success_rate": (sum(success_rates) / len(success_rates)) if success_rates else None,
         "avg_engagement_rate": (sum(engagement_rates) / len(engagement_rates)) if engagement_rates else None,
     }
+
+
+@router.post(
+    "/runs/{run_id}/recompute",
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_action(Action.SYSTEM_CONFIGURE))],
+)
+def recompute_run_rollup(
+    run_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Admin replay (Phase 2 §12): queues a fresh rollup for a finished run
+    through the outbox, e.g. after its 'run.completed' event was
+    dead-lettered (campaign.analytics.events.dlq) or for a cancelled run.
+    Idempotent - the rollup is an upsert, so repeating it is harmless."""
+    run = db.get(CampaignRun, run_id)
+    if run is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "campaign run not found")
+    if run.status not in ("COMPLETED", "CANCELLED"):
+        raise HTTPException(status.HTTP_409_CONFLICT, f"run is {run.status}; only finished runs are recomputed")
+    write_event(
+        db,
+        aggregate_type="campaign_run",
+        aggregate_id=str(run_id),
+        event_type="analytics.recompute_requested",
+        payload={"campaign_run_id": run_id, "requested_by": current_user.id},
+        kafka_topic="campaign.analytics.events",
+        kafka_key=str(run_id),
+    )
+    write_audit_log(db, actor_id=current_user.id, action="ANALYTICS_RECOMPUTE_REQUESTED",
+                    entity_type="campaign_run", entity_id=str(run_id))
+    db.commit()
+    return {"campaign_run_id": run_id, "status": "queued"}

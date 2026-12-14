@@ -23,13 +23,10 @@ from app.models.analytics import AnalyticsRollup
 def compute_and_store_rollup(db: Session, campaign_run_id: int) -> AnalyticsRollup:
     core = compute_core_metrics(db, campaign_run_id)
 
-    audience_msisdns = [
-        r[0]
-        for r in db.execute(
-            text("SELECT customer_msisdn FROM campaign.audience_members WHERE campaign_run_id = :id AND eligible"),
-            {"id": campaign_run_id},
-        ).all()
-    ]
+    audience_size = db.execute(
+        text("SELECT count(*) FROM campaign.audience_members WHERE campaign_run_id = :id AND eligible"),
+        {"id": campaign_run_id},
+    ).scalar_one()
 
     run = db.execute(
         text("SELECT started_at, completed_at FROM campaign.campaign_runs WHERE id = :id"),
@@ -38,8 +35,13 @@ def compute_and_store_rollup(db: Session, campaign_run_id: int) -> AnalyticsRoll
     window_start = run.started_at or datetime.now(timezone.utc)
     window_end = run.completed_at or datetime.now(timezone.utc)
 
-    chat_engagement = compute_chat_engagement(db, audience_msisdns, window_start, window_end)
-    provider_engagement = compute_provider_engagement(db, audience_msisdns, window_start, window_end)
+    # The audience is joined in SQL (Phase 2 §12) - never loaded into Python.
+    chat_engagement = compute_chat_engagement(
+        db, None, window_start, window_end, audience_run_id=campaign_run_id
+    )
+    provider_engagement = compute_provider_engagement(
+        db, None, window_start, window_end, audience_run_id=campaign_run_id, audience_size=audience_size
+    )
 
     rollup = db.get(AnalyticsRollup, campaign_run_id)
     if rollup is None:

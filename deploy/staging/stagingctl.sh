@@ -297,6 +297,7 @@ case "$cmd" in
   scratchdb) guard; scratchdb "$@" ;;
   migrate-db) guard; migrate_db "$@" ;;
   itest) guard; itest "$@" ;;
+  hostpy) guard; db="${1:?db}"; shift; ( host_env "$db"; cd "$ROOT/backend" && PYTHONPATH="$ROOT/backend" .venv/bin/python "$@" ) ;;
   logs) dc logs -f --tail=100 "$@" ;;
   stop) dc stop ;;
   start) guard; dc start ;;
