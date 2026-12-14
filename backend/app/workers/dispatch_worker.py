@@ -1,104 +1,308 @@
-"""Consumes one channel's campaign.dispatch.{sms,ivr,doctor} topic and
-calls app.services.dispatch_service.process_dispatch_message for each
-command - the actual Kannel-calling hot path. One process per channel
-(WORKER_TYPE=dispatch-sms/dispatch-ivr/dispatch-doctor selects which topic
-via stub_runner), matching channel_configs' independent per-channel TPS
-sub-allocations.
+"""Dispatch worker: consumes campaign.dispatch.<channel> and submits to Kannel.
 
-Rate-limit backpressure (app.redis.ratelimit.acquire_blocking) is handled
-inside process_dispatch_message: when the ceiling is saturated, it raises
-TimeoutError instead of touching the DB. Simply *not* calling commit()
-would NOT redeliver this message on the next poll() within the same live
-session - librdkafka's fetch position already advanced past it regardless
-of whether the offset was committed, and if a later message's commit()
-then succeeds, that commit's watermark silently jumps past this one,
-permanently losing it even on a future restart (Kafka offset commits are
-a single moving high-water mark per partition, not sparse
-acknowledgments). The correct fix is an explicit seek() back to this
-message's own offset before the next poll(), so it is genuinely
-re-fetched and retried in place - the partition is intentionally blocked
-on this message until the rate limiter admits it, exactly like the
-single-threaded legacy scripts' own throttling loop, just coordinated
-globally now instead of per-script.
+Phase 2 design (D-1, D-3, §11):
+
+* Batch consume (settings.dispatch_batch_size records), then one
+  eligibility/status prefilter query per run in the batch.
+  - not QUEUED, or run not RUNNING  -> no-op (resolved; e.g. already sent,
+    paused, cancelled, or a duplicate command)
+  - ineligible (DND / subscribed / cooldown) -> SUPPRESSED with reason,
+    without consuming rate-limit capacity
+  - eligible -> submitted concurrently (settings.dispatch_concurrency):
+    rate-limit slot -> durable claim (committed) -> Kannel -> outcome
+    transaction (see app.services.dispatch_service).
+* Offsets: after the batch, each partition commits up to (not including)
+  its lowest *unresolved* offset; partitions with unresolved records are
+  rewound to it and retried after a backoff. A record is unresolved only
+  if it failed before its claim (rate limiter/Redis down, DB down) - it is
+  still QUEUED and nothing was sent. Once claimed, a record is resolved
+  for offset purposes even if recording the outcome failed: the reaper
+  turns that claim into FAILED_UNCONFIRMED; it is never re-sent.
+* Fail closed: Redis unavailable -> no slot -> no claim -> no send.
+* Stale subscriber projection -> the run is paused with a reason (never
+  dispatches on unverifiable eligibility).
+* Graceful shutdown: SIGTERM stops polling, lets in-flight submissions
+  finish and record, commits, closes the consumer and HTTP pool.
 """
+
+from __future__ import annotations
 
 import json
 import os
+import socket
 import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 
-from confluent_kafka import Consumer, TopicPartition
+from confluent_kafka import Consumer, KafkaException, TopicPartition
 
 from app.core.config import get_settings
 from app.core.db import SessionLocal
 from app.core.logging import configure_logging, get_logger
-from app.services.dispatch_service import process_dispatch_message
+from app.gateways import kannel
+from app.kafka.producer import close_producer
+from app.observability import metrics
+from app.redis.ratelimit import RateLimiterUnavailable, acquire_blocking
+from app.services import dispatch_service as ds
+from app.services import eligibility_service as elig
+from app.workers.runtime import (
+    Heartbeat,
+    backoff_delay,
+    install_signal_handlers,
+    is_infrastructure_error,
+    shutdown_requested,
+    sleep_interruptible,
+)
 
 settings = get_settings()
 configure_logging(settings.environment)
 
-CHANNEL = os.environ.get("WORKER_TYPE", "dispatch-sms").removeprefix("dispatch-").upper()
-TOPIC = f"campaign.dispatch.{CHANNEL.lower()}"
+WORKER_TYPE = os.environ.get("WORKER_TYPE", "dispatch-sms")
+CHANNEL = WORKER_TYPE.removeprefix("dispatch-").upper()
+TOPIC = ds.dispatch_topic(CHANNEL)
 GROUP_ID = f"dispatch-{CHANNEL.lower()}-workers"
+WORKER_ID = f"{socket.gethostname()}:{os.getpid()}"
 
-logger = get_logger(component="worker", worker_type=f"dispatch-{CHANNEL.lower()}")
+logger = get_logger(component="worker", worker_type=WORKER_TYPE)
+
+OUTCOME_RECORD_ATTEMPTS = 6
 
 
-def handle_message(db, payload: dict) -> None:
-    process_dispatch_message(
-        db,
-        message_id=payload["message_id"],
-        campaign_run_id=payload["campaign_run_id"],
-        channel=payload["channel"],
-        text_body=payload.get("text"),
-        sender_id=payload["sender_id"],
-    )
+@dataclass
+class Record:
+    msg: object
+    command: dict
+    resolved: bool = False
+
+
+def parse_command(raw: bytes) -> dict | None:
+    """Accepts a bare dispatch command (bulk publishing) or an outbox
+    envelope {event_type: 'dispatch.command', payload: {...}} (retries and
+    recovery republishes)."""
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if isinstance(data, dict) and "payload" in data and "event_type" in data:
+        data = data["payload"]
+    if not isinstance(data, dict) or "message_id" not in data or "campaign_run_id" not in data:
+        return None
+    return data
+
+
+def _record_outcome_with_retry(claim, cand, result) -> None:
+    for attempt in range(1, OUTCOME_RECORD_ATTEMPTS + 1):
+        db = SessionLocal()
+        try:
+            status = ds.record_outcome(
+                db, claim=claim, channel=CHANNEL, result=result, cooldown_category=cand.cooldown_category,
+                cooldown_days=cand.cooldown_days, is_staff=cand.is_staff,
+            )
+            if status:
+                metrics.incr(f"dispatch:{CHANNEL}:status:{status}", rate=status == "SENT")
+            metrics.incr(ds.GATEWAY_DETAIL_METRIC[result.detail])
+            return
+        except Exception as exc:  # noqa: BLE001
+            db.rollback()
+            logger.error("dispatch.outcome_record_failed", message_id=claim.message_id, attempt=attempt,
+                         error_type=type(exc).__name__)
+            if attempt == OUTCOME_RECORD_ATTEMPTS:
+                # Leave it SUBMITTING: the reaper resolves the expired claim to
+                # FAILED_UNCONFIRMED (conservative - the gateway may have accepted it).
+                metrics.incr("dispatch:outcome_record_abandoned")
+                return
+            time.sleep(backoff_delay(attempt, base=0.5, cap=8.0))
+        finally:
+            db.close()
+
+
+def submit_one(rec: Record, cand: elig.DispatchCandidate) -> None:
+    """Runs in the worker pool. Sets rec.resolved once the record no longer
+    needs redelivery. Raises on pre-claim infrastructure failure."""
+    cmd = rec.command
+    if not acquire_blocking(CHANNEL, max_wait_seconds=settings.dispatch_ratelimit_max_wait_seconds):
+        metrics.incr(f"dispatch:{CHANNEL}:ratelimit_timeouts")
+        return  # unresolved, still QUEUED - retried
+    db = SessionLocal()
+    try:
+        claim = ds.claim_message(db, message_id=cand.message_id, campaign_run_id=cand.campaign_run_id,
+                                 worker_id=WORKER_ID)
+    finally:
+        db.close()
+    if claim is None:
+        rec.resolved = True  # raced with pause/stop/another delivery - nothing to do
+        return
+    rec.resolved = True  # claimed: must never be re-sent from this record
+    result = ds.submit_claimed(claim, text_body=cmd.get("text"), sender_id=cmd.get("sender_id") or "")
+    metrics.incr(f"dispatch:{CHANNEL}:gateway_requests", rate=True)
+    _record_outcome_with_retry(claim, cand, result)
+
+
+class DispatchWorker:
+    def __init__(self):
+        self.hb = Heartbeat(WORKER_TYPE)
+        self.pool = ThreadPoolExecutor(max_workers=settings.dispatch_concurrency, thread_name_prefix="submit")
+        self.consumer = Consumer(
+            {
+                "bootstrap.servers": settings.kafka_bootstrap_servers,
+                "group.id": GROUP_ID,
+                "auto.offset.reset": "earliest",
+                "enable.auto.commit": False,
+                "max.poll.interval.ms": 300_000,
+                "session.timeout.ms": 45_000,
+                "partition.assignment.strategy": "cooperative-sticky",
+            }
+        )
+        self.failures = 0
+        self.paused_runs: set[int] = set()
+
+    # -- batch processing --------------------------------------------------
+    def _handle_run(self, run_id: int, recs: list[Record]) -> list:
+        """Prefilters one run's records; returns futures of submissions."""
+        db = SessionLocal()
+        try:
+            cands = {c.message_id: c for c in elig.load_dispatch_candidates(
+                db, run_id, [r.command["message_id"] for r in recs])}
+            runnable = [c for c in cands.values() if c.status == "QUEUED" and c.run_status == "RUNNING"]
+            if runnable:
+                stale = elig.projection_freshness(db, list(runnable[0].product_exclusion_codes), cache_seconds=30)
+                if stale:
+                    ds.pause_run(db, run_id, actor_id=None, reason=f"auto-paused: {elig.ProjectionStale(stale)}"[:500])
+                    logger.error("dispatch.run_auto_paused_projection_stale", campaign_run_id=run_id, stale=stale)
+                    metrics.incr("eligibility:projection_stale_pauses")
+                    for r in recs:
+                        r.resolved = True  # QUEUED messages are republished on resume
+                    return []
+            to_suppress = [(c.message_id, c.reason) for c in runnable if c.reason]
+            if to_suppress:
+                n = ds.suppress_messages(db, run_id, to_suppress)
+                db.commit()
+                metrics.incr(f"dispatch:{CHANNEL}:suppressed", n)
+        finally:
+            db.close()
+
+        futures = []
+        for r in recs:
+            c = cands.get(r.command["message_id"])
+            if c is None or c.status != "QUEUED" or c.run_status != "RUNNING" or c.reason:
+                r.resolved = True  # no-op, suppressed, or unknown message (cannot be dispatched)
+                continue
+            futures.append((r, self.pool.submit(submit_one, r, c)))
+        return futures
+
+    def process_batch(self, msgs: list) -> list[Record]:
+        recs: list[Record] = []
+        by_run: dict[int, list[Record]] = defaultdict(list)
+        for m in msgs:
+            cmd = parse_command(m.value())
+            rec = Record(m, cmd or {})
+            recs.append(rec)
+            if cmd is None:
+                logger.error("dispatch.malformed_command", topic=m.topic(), partition=m.partition(), offset=m.offset())
+                metrics.incr(f"dispatch:{CHANNEL}:malformed_commands")
+                rec.resolved = True  # poison: cannot be dispatched by anyone
+                continue
+            by_run[int(cmd["campaign_run_id"])].append(rec)
+
+        futures = []
+        for run_id, run_recs in by_run.items():
+            try:
+                futures.extend(self._handle_run(run_id, run_recs))
+            except Exception as exc:  # noqa: BLE001 - prefilter failed: whole run group unresolved
+                logger.error("dispatch.prefilter_failed", campaign_run_id=run_id, error_type=type(exc).__name__,
+                             infrastructure=is_infrastructure_error(exc))
+        for rec, fut in futures:
+            try:
+                fut.result()
+            except RateLimiterUnavailable as exc:
+                metrics.incr(f"dispatch:{CHANNEL}:ratelimiter_unavailable")
+                logger.error("dispatch.fail_closed_ratelimiter", error=str(exc)[:200])
+            except Exception as exc:  # noqa: BLE001
+                logger.error("dispatch.submit_failed", error_type=type(exc).__name__, resolved=rec.resolved,
+                             infrastructure=is_infrastructure_error(exc))
+        return recs
+
+    def commit_and_rewind(self, recs: list[Record]) -> bool:
+        """Commits per partition up to the first unresolved record; rewinds
+        partitions that have one. Returns True if anything is unresolved."""
+        by_tp: dict[tuple[str, int], list[Record]] = defaultdict(list)
+        for r in recs:
+            by_tp[(r.msg.topic(), r.msg.partition())].append(r)
+        commits, rewinds = [], []
+        for (topic, part), rs in by_tp.items():
+            rs.sort(key=lambda r: r.msg.offset())
+            first_unresolved = next((r for r in rs if not r.resolved), None)
+            if first_unresolved is None:
+                commits.append(TopicPartition(topic, part, rs[-1].msg.offset() + 1))
+            else:
+                if first_unresolved.msg.offset() > rs[0].msg.offset():
+                    commits.append(TopicPartition(topic, part, first_unresolved.msg.offset()))
+                rewinds.append(TopicPartition(topic, part, first_unresolved.msg.offset()))
+        if commits:
+            try:
+                self.consumer.commit(offsets=commits, asynchronous=False)
+            except KafkaException as exc:
+                logger.warning("dispatch.commit_failed", error=str(exc)[:200])
+        for tp in rewinds:
+            try:
+                self.consumer.seek(tp)
+            except KafkaException as exc:
+                logger.warning("dispatch.seek_failed", error=str(exc)[:200])
+        return bool(rewinds)
+
+    def run(self) -> None:
+        install_signal_handlers()
+        self.consumer.subscribe([TOPIC])
+        logger.info("dispatch_worker.start", topic=TOPIC, group=GROUP_ID, concurrency=settings.dispatch_concurrency,
+                    batch=settings.dispatch_batch_size, worker_id=WORKER_ID)
+        try:
+            while not shutdown_requested():
+                self.hb.beat()
+                msgs = self.consumer.consume(num_messages=settings.dispatch_batch_size, timeout=1.0)
+                msgs = [m for m in msgs if not m.error()] if msgs else []
+                if not msgs:
+                    continue
+                recs = self.process_batch(msgs)
+                unresolved = self.commit_and_rewind(recs)
+                if unresolved:
+                    self.failures += 1
+                    delay = backoff_delay(self.failures, base=0.5, cap=15.0)
+                    metrics.incr(f"dispatch:{CHANNEL}:batch_retries")
+                    logger.warning("dispatch.batch_unresolved", unresolved=sum(not r.resolved for r in recs),
+                                   retry_in_s=round(delay, 2))
+                    # Pause everything while backing off: poll() keeps us in the group
+                    # but must not hand us (and thereby skip) any record.
+                    assigned = self.consumer.assignment()
+                    self.consumer.pause(assigned)
+                    try:
+                        end = time.time() + delay
+                        while time.time() < end and not shutdown_requested():
+                            self.hb.beat()
+                            stray = self.consumer.poll(0)
+                            if stray is not None and not stray.error():
+                                self.consumer.seek(TopicPartition(stray.topic(), stray.partition(), stray.offset()))
+                            sleep_interruptible(min(0.5, end - time.time()))
+                    finally:
+                        try:
+                            self.consumer.resume(self.consumer.assignment())
+                        except KafkaException:
+                            pass
+                else:
+                    self.failures = 0
+        finally:
+            self.pool.shutdown(wait=True)
+            try:
+                self.consumer.close()
+            except Exception:  # noqa: BLE001
+                pass
+            kannel.close_client()
+            close_producer()
+            logger.info("dispatch_worker.stopped")
 
 
 def run() -> None:
-    consumer = Consumer(
-        {
-            "bootstrap.servers": settings.kafka_bootstrap_servers,
-            "group.id": GROUP_ID,
-            "auto.offset.reset": "earliest",
-            "enable.auto.commit": False,
-            # One message's handling is bounded (a rate-limit wait capped
-            # at 5s plus one Kannel HTTP call) - the default 5-minute
-            # max.poll.interval.ms is generous here, no override needed.
-        }
-    )
-    consumer.subscribe([TOPIC])
-    logger.info("dispatch_worker.start", topic=TOPIC, channel=CHANNEL)
-
-    try:
-        while True:
-            msg = consumer.poll(timeout=1.0)
-            if msg is None:
-                continue
-            if msg.error():
-                logger.error("dispatch_worker.consume_error", error=str(msg.error()))
-                continue
-
-            payload = json.loads(msg.value())
-            db = SessionLocal()
-            try:
-                handle_message(db, payload)
-                consumer.commit(msg)
-            except TimeoutError:
-                # Rate limiter saturated - no DB write happened. Seek back
-                # to this exact message so it is retried in place (see
-                # module docstring for why not-committing alone is not
-                # sufficient here).
-                db.rollback()
-                logger.info("dispatch_worker.rate_limited_retry", topic=msg.topic(), offset=msg.offset())
-                consumer.seek(TopicPartition(msg.topic(), msg.partition(), msg.offset()))
-                time.sleep(0.2)
-            except Exception:
-                logger.exception("dispatch_worker.handle_failed", kafka_payload=payload)
-                db.rollback()
-            finally:
-                db.close()
-    finally:
-        consumer.close()
+    DispatchWorker().run()
 
 
 if __name__ == "__main__":

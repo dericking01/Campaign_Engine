@@ -1,44 +1,86 @@
-"""Message queuing, dispatch, and run lifecycle orchestration - Phase 5.
+"""Message queuing, dispatch, and run lifecycle orchestration.
 
-Mirrors the split established in app.services.campaign_service: the API
-only validates and writes an outbox event (fast, synchronous); the actual
-work (materializing potentially millions of `messages` rows and publishing
-one dispatch command per message) runs out-of-process in worker-scheduler,
-which calls queue_run_messages() below.
+Phase 2 rewrite of the dispatch path (D-1, D-3, D-4, D-6..D-9). The full
+state machine is documented in docs/architecture.md "Dispatch state
+machine"; in short:
 
-Resumability: materializing is `INSERT ... ON CONFLICT DO NOTHING`
-(safe to re-run), and publishing is "re-select everything still QUEUED and
-publish it" (also safe to re-run - a message only leaves QUEUED once a
-dispatcher's CAS claims it as SUBMITTING, so a message already claimed by
-the time a redelivery/resume re-runs the publish loop simply won't be
-selected again). The same _publish_queued_messages() helper backs both the
-initial queue and campaign-runs/{id}/resume, since "republish everything
-still QUEUED" is exactly what resuming a paused run needs too.
+    CREATED -> QUEUED | SUPPRESSED | CANCELLED
+    QUEUED -> SUBMITTING (claim) | SUPPRESSED (pre-submit check) | CANCELLED
+    SUBMITTING -> SENT | RETRYING | DEAD | FAILED_UNCONFIRMED
+    RETRYING -> QUEUED (retry scheduler, run RUNNING) | CANCELLED
+    terminal: SENT, DEAD, FAILED_UNCONFIRMED, CANCELLED, SUPPRESSED
+
+One submission attempt = three steps, never one long transaction:
+
+1. claim_message(): a short transaction that CASes QUEUED -> SUBMITTING
+   with a fresh claim_token (UUID = attempt id), claimed_at and claimed_by,
+   and COMMITS before the gateway is contacted. No transaction or row lock
+   is held during the HTTP request.
+2. the Kannel request (app.gateways.kannel, pooled client).
+3. record_outcome(): a separate transaction that applies the outcome only
+   if the message is still SUBMITTING *with the same claim_token*. If the
+   recovery reaper already resolved an expired claim (FAILED_UNCONFIRMED),
+   the late outcome is stored as audit evidence only and never overwrites
+   the recovery decision. Replaying it is idempotent.
+
+A crash between 1 and 3 leaves SUBMITTING behind; the reaper resolves it
+to FAILED_UNCONFIRMED after settings.dispatch_claim_expiry_seconds. The
+message is never put back to QUEUED, because it may have been sent.
 """
 
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.gateways import kannel
+from app.gateways.kannel import DispatchOutcome, GatewayDetail
 from app.kafka.producer import publish_batch
 from app.models.campaigns import Campaign, CampaignRun
-from app.redis.ratelimit import acquire_blocking
+from app.observability import metrics
+from app.services import eligibility_service as elig
 from app.services.audit import write_audit_log
 from app.services.outbox import write_event
 
+settings = get_settings()
 logger = get_logger(component="dispatch_service")
 
-PUBLISH_BATCH_SIZE = 2000
+PUBLISH_BATCH_SIZE = 5000
 DEFAULT_MAX_ATTEMPTS = 5
 RUNNABLE_STATUSES = {"READY", "SCHEDULED"}
 CANCELLABLE_MESSAGE_STATUSES = ("CREATED", "QUEUED", "RETRYING")
+NON_TERMINAL_MESSAGE_STATUSES = ("CREATED", "QUEUED", "SUBMITTING", "RETRYING")
+TERMINAL_MESSAGE_STATUSES = ("SENT", "DEAD", "FAILED_UNCONFIRMED", "CANCELLED", "SUPPRESSED")
+# Customer may have received the message -> counts as contacted for
+# cooldown and rotation (conservative for ambiguous outcomes).
+CONTACTED_STATUSES = ("SENT", "FAILED_UNCONFIRMED")
 
 
-def _dispatch_topic(channel: str) -> str:
+def dispatch_topic(channel: str) -> str:
     return f"campaign.dispatch.{channel.lower()}"
+
+
+def dispatch_command(message_id: int, campaign_run_id: int, msisdn: str, channel: str, body: str | None,
+                     sender_id: str | None) -> dict:
+    return {
+        "message_id": message_id,
+        "campaign_run_id": campaign_run_id,
+        "customer_msisdn": msisdn,
+        "channel": channel,
+        "text": body,
+        "sender_id": sender_id,
+    }
+
+
+# ===========================================================================
+# Run start / queueing
+# ===========================================================================
 
 
 def request_run_start(db: Session, campaign_run_id: int, actor_id: int | None = None) -> CampaignRun:
@@ -47,6 +89,10 @@ def request_run_start(db: Session, campaign_run_id: int, actor_id: int | None = 
         raise ValueError(f"campaign_run {campaign_run_id} not found")
     if run.status not in RUNNABLE_STATUSES:
         raise ValueError(f"campaign_run {campaign_run_id} is '{run.status}', not ready to start")
+    campaign = db.get(Campaign, run.campaign_id)
+    stale = elig.projection_freshness(db, list(campaign.product_exclusion_codes or []))
+    if stale:
+        raise ValueError(str(elig.ProjectionStale(stale)) + " - run a subscriber sync first")
 
     write_event(
         db,
@@ -64,7 +110,13 @@ def request_run_start(db: Session, campaign_run_id: int, actor_id: int | None = 
     return run
 
 
-def _publish_queued_messages(db: Session, campaign_run_id: int) -> int:
+def publish_queued_messages(db: Session, campaign_run_id: int) -> int:
+    """(Re)publishes one dispatch command per QUEUED message of the run,
+    keyset-paginated. Every batch must be broker-acknowledged
+    (publish_batch raises otherwise - the caller's retry re-runs this
+    idempotent loop; duplicate commands are harmless because a message is
+    only ever claimed from QUEUED by CAS). Records the completion time in
+    campaign_runs.dispatch_published_at (stranded-QUEUED detection)."""
     total = 0
     last_id = 0
     while True:
@@ -79,40 +131,41 @@ def _publish_queued_messages(db: Session, campaign_run_id: int) -> int:
         ).all()
         if not rows:
             break
-
-        records = [
-            (
-                _dispatch_topic(r.channel),
-                r.customer_msisdn,
-                {
-                    "message_id": r.id,
-                    "campaign_run_id": campaign_run_id,
-                    "customer_msisdn": r.customer_msisdn,
-                    "channel": r.channel,
-                    "text": r.message_body,
-                    "sender_id": r.sender_id,
-                },
-            )
-            for r in rows
-        ]
-        publish_batch(records)
+        publish_batch(
+            [
+                (
+                    dispatch_topic(r.channel),
+                    r.customer_msisdn,
+                    dispatch_command(r.id, campaign_run_id, r.customer_msisdn, r.channel, r.message_body, r.sender_id),
+                )
+                for r in rows
+            ]
+        )
         total += len(rows)
         last_id = rows[-1].id
-
+        db.commit()  # end the read snapshot between pages (no long-lived transaction)
+    db.execute(
+        text("UPDATE campaign.campaign_runs SET dispatch_published_at = now() WHERE id = :id"),
+        {"id": campaign_run_id},
+    )
+    db.commit()
+    metrics.incr("dispatch:commands_published", total)
     return total
 
 
 def queue_run_messages(db: Session, campaign_run_id: int) -> int:
-    """Materializes messages for a READY/SCHEDULED run and publishes them
-    to their channel dispatch topics. Safe to re-run (see module
-    docstring) - the entry point invoked by worker-scheduler on
-    'run.start_requested'."""
+    """Materialises messages for a READY/SCHEDULED run, re-checks
+    eligibility (run-start check: DND/subscriber/cooldown -> SUPPRESSED),
+    moves the rest to QUEUED, marks the run RUNNING and publishes the
+    dispatch commands. Safe to re-run (redelivery of run.start_requested)."""
     run = db.get(CampaignRun, campaign_run_id)
     if run is None:
         raise ValueError(f"campaign_run {campaign_run_id} not found")
     if run.status == "RUNNING":
         logger.info("dispatch.run_already_running", campaign_run_id=campaign_run_id)
-        return _publish_queued_messages(db, campaign_run_id)
+        published = publish_queued_messages(db, campaign_run_id)
+        check_and_complete_run(db, campaign_run_id, force=True)
+        return published
     if run.status not in RUNNABLE_STATUSES:
         logger.info("dispatch.skip_not_runnable", campaign_run_id=campaign_run_id, status=run.status)
         return 0
@@ -121,12 +174,26 @@ def queue_run_messages(db: Session, campaign_run_id: int) -> int:
     if campaign is None:
         raise ValueError(f"campaign {run.campaign_id} not found")
 
-    # sender_id resolution: campaigns.sender_id overrides every channel's
-    # default when set; otherwise each row falls back to that channel's own
-    # channel_configs.sender_id (e.g. DOCTOR -> "AFYACALL", SMS/IVR ->
-    # "15723" - see migration 0006). Resolved once here, at materialize
-    # time, and carried on the row itself so the dispatch/retry hot path
-    # never needs to look it up again.
+    stale = elig.projection_freshness(db, list(campaign.product_exclusion_codes or []))
+    if stale:
+        # Fail closed: leave the run READY (operator syncs, then starts again).
+        db.execute(
+            text("UPDATE campaign.campaign_runs SET status_reason = :r, updated_at = now() WHERE id = :id"),
+            {"id": campaign_run_id, "r": f"start refused: {elig.ProjectionStale(stale)}"[:500]},
+        )
+        db.commit()
+        logger.warning("dispatch.start_refused_projection_stale", campaign_run_id=campaign_run_id, stale=stale)
+        metrics.incr("eligibility:projection_stale_refusals")
+        return 0
+
+    params = {
+        "run_id": campaign_run_id,
+        "message_body": campaign.message_template,
+        "channels": campaign.channels,
+        "sender_id_override": campaign.sender_id,
+    }
+    # sender_id: campaign override, else the channel default - resolved once
+    # here and carried on the row (dispatch never looks it up again).
     db.execute(
         text("""
             INSERT INTO campaign.messages
@@ -134,28 +201,16 @@ def queue_run_messages(db: Session, campaign_run_id: int) -> int:
             SELECT :run_id, am.customer_msisdn, ch.channel, 'CREATED', :message_body,
                    COALESCE(:sender_id_override, cc.sender_id)
             FROM campaign.audience_members am
-            CROSS JOIN unnest(:channels) AS ch(channel)
+            CROSS JOIN unnest(CAST(:channels AS text[])) AS ch(channel)
             JOIN campaign.channel_configs cc ON cc.channel = ch.channel
             WHERE am.campaign_run_id = :run_id AND am.eligible
             ON CONFLICT (campaign_run_id, customer_msisdn, channel) DO NOTHING
         """),
-        {
-            "run_id": campaign_run_id,
-            "message_body": campaign.message_template,
-            "channels": campaign.channels,
-            "sender_id_override": campaign.sender_id,
-        },
+        params,
     )
-
     if campaign.include_staff_notifications:
-        # Compliance requirement: every active staff_contacts row receives
-        # every message a running campaign sends. Snapshotted from the
-        # roster as plain msisdn/name data (no FK - see app.models.staff),
-        # exactly like audience_members already stores customer_msisdn
-        # directly rather than referencing a customers table. A staff
-        # member who is also in the real audience naturally dedupes via
-        # the same (campaign_run_id, customer_msisdn, channel) uniqueness
-        # constraint (ON CONFLICT DO NOTHING) - never a duplicate send.
+        # Compliance copies: every active staff contact receives every message
+        # (deduplicated against the audience by the unique constraint).
         db.execute(
             text("""
                 INSERT INTO campaign.messages
@@ -163,18 +218,15 @@ def queue_run_messages(db: Session, campaign_run_id: int) -> int:
                 SELECT :run_id, sc.msisdn, ch.channel, 'CREATED', :message_body,
                        COALESCE(:sender_id_override, cc.sender_id)
                 FROM campaign.staff_contacts sc
-                CROSS JOIN unnest(:channels) AS ch(channel)
+                CROSS JOIN unnest(CAST(:channels AS text[])) AS ch(channel)
                 JOIN campaign.channel_configs cc ON cc.channel = ch.channel
                 WHERE sc.is_active
                 ON CONFLICT (campaign_run_id, customer_msisdn, channel) DO NOTHING
             """),
-            {
-                "run_id": campaign_run_id,
-                "message_body": campaign.message_template,
-                "channels": campaign.channels,
-                "sender_id_override": campaign.sender_id,
-            },
+            params,
         )
+
+    suppressed = elig.suppress_ineligible_created_messages(db, campaign_run_id)
 
     db.execute(
         text("""
@@ -186,112 +238,159 @@ def queue_run_messages(db: Session, campaign_run_id: int) -> int:
     db.execute(
         text("""
             UPDATE campaign.campaign_runs
-            SET status = 'RUNNING', started_at = COALESCE(started_at, now()), updated_at = now()
+            SET status = 'RUNNING', started_at = COALESCE(started_at, now()), status_reason = NULL,
+                updated_at = now()
             WHERE id = :run_id
         """),
         {"run_id": campaign_run_id},
     )
     db.commit()
+    if any(suppressed.values()):
+        logger.info("dispatch.run_start_suppressed", campaign_run_id=campaign_run_id, **suppressed)
+        metrics.incr("dispatch:suppressed_at_start", sum(suppressed.values()))
 
-    published = _publish_queued_messages(db, campaign_run_id)
+    published = publish_queued_messages(db, campaign_run_id)
     logger.info("dispatch.run_queued", campaign_run_id=campaign_run_id, published=published)
+    # Zero-eligible / fully-suppressed runs have nothing to dispatch and must
+    # still complete (D-8).
+    check_and_complete_run(db, campaign_run_id, force=True)
     return published
 
 
-def pause_run(db: Session, campaign_run_id: int, actor_id: int | None = None) -> bool:
+# ===========================================================================
+# Pause / resume / stop
+# ===========================================================================
+
+
+def pause_run(db: Session, campaign_run_id: int, actor_id: int | None = None, reason: str | None = None) -> bool:
+    """RUNNING -> PAUSED. Dispatchers stop claiming (the claim CAS requires
+    RUNNING); in-flight SUBMITTING requests finish and record normally;
+    RETRYING messages stay RETRYING until the run resumes."""
     result = db.execute(
         text("""
-            UPDATE campaign.campaign_runs SET status = 'PAUSED', paused_at = now(), updated_at = now()
+            UPDATE campaign.campaign_runs SET status = 'PAUSED', paused_at = now(), status_reason = :reason,
+                   updated_at = now()
             WHERE id = :id AND status = 'RUNNING'
         """),
-        {"id": campaign_run_id},
+        {"id": campaign_run_id, "reason": reason},
     )
     if result.rowcount > 0:
         write_audit_log(
-            db, actor_id=actor_id, action="campaign_run.pause", entity_type="campaign_run", entity_id=str(campaign_run_id)
+            db, actor_id=actor_id, action="campaign_run.pause", entity_type="campaign_run",
+            entity_id=str(campaign_run_id), reason=reason,
         )
     db.commit()
     return result.rowcount > 0
 
 
 def resume_run(db: Session, campaign_run_id: int, actor_id: int | None = None) -> int:
+    """PAUSED -> RUNNING, then republishes every still-QUEUED message
+    (commands consumed during the pause were no-ops). Returns the count
+    republished, or -1 if the run was not PAUSED."""
+    run = db.get(CampaignRun, campaign_run_id)
+    if run is None or run.status != "PAUSED":
+        return -1
+    campaign = db.get(Campaign, run.campaign_id)
+    stale = elig.projection_freshness(db, list(campaign.product_exclusion_codes or []))
+    if stale:
+        raise ValueError(str(elig.ProjectionStale(stale)) + " - run a subscriber sync first")
     result = db.execute(
         text("""
-            UPDATE campaign.campaign_runs SET status = 'RUNNING', updated_at = now()
+            UPDATE campaign.campaign_runs SET status = 'RUNNING', status_reason = NULL, updated_at = now()
             WHERE id = :id AND status = 'PAUSED'
         """),
         {"id": campaign_run_id},
     )
     if result.rowcount == 0:
         db.commit()
-        return 0
-
-    published = _publish_queued_messages(db, campaign_run_id)
+        return -1
     write_audit_log(
-        db,
-        actor_id=actor_id,
-        action="campaign_run.resume",
-        entity_type="campaign_run",
-        entity_id=str(campaign_run_id),
-        new_value={"republished": published},
+        db, actor_id=actor_id, action="campaign_run.resume", entity_type="campaign_run", entity_id=str(campaign_run_id)
     )
     db.commit()
+    published = publish_queued_messages(db, campaign_run_id)
+    check_and_complete_run(db, campaign_run_id, force=True)
     return published
 
 
 def stop_run(db: Session, campaign_run_id: int, actor_id: int | None = None) -> bool:
+    """READY/SCHEDULED/RUNNING/PAUSED -> CANCELLED (terminal). Every
+    not-yet-submitted message (CREATED/QUEUED/RETRYING) is CANCELLED;
+    SUBMITTING requests in flight finish and record their real outcome.
+    Rotation reservations are released by the recovery loop's
+    finalisation once nothing is in flight."""
     result = db.execute(
         text("""
             UPDATE campaign.campaign_runs SET status = 'CANCELLED', completed_at = now(), updated_at = now()
-            WHERE id = :id AND status IN ('RUNNING', 'PAUSED')
+            WHERE id = :id AND status IN ('READY', 'SCHEDULED', 'RUNNING', 'PAUSED')
         """),
         {"id": campaign_run_id},
     )
     if result.rowcount > 0:
-        db.execute(
+        cancelled = db.execute(
             text("""
                 UPDATE campaign.messages SET status = 'CANCELLED', updated_at = now()
                 WHERE campaign_run_id = :id AND status = ANY(:statuses)
             """),
             {"id": campaign_run_id, "statuses": list(CANCELLABLE_MESSAGE_STATUSES)},
-        )
+        ).rowcount
         write_audit_log(
-            db, actor_id=actor_id, action="campaign_run.stop", entity_type="campaign_run", entity_id=str(campaign_run_id)
+            db, actor_id=actor_id, action="campaign_run.stop", entity_type="campaign_run",
+            entity_id=str(campaign_run_id), new_value={"messages_cancelled": cancelled},
         )
     db.commit()
     return result.rowcount > 0
 
 
-NON_TERMINAL_MESSAGE_STATUSES = ("CREATED", "QUEUED", "SUBMITTING", "RETRYING")
+# ===========================================================================
+# Completion (D-7, D-8)
+# ===========================================================================
 
 
-def check_and_complete_run(db: Session, campaign_run_id: int) -> bool:
-    """Called by worker-message-events after every terminal message
-    outcome (see app.workers.message_events_worker) - RUNNING -> COMPLETED
-    once every message for the run has reached a terminal status
-    (SENT/DEAD/FAILED_UNCONFIRMED/CANCELLED). Idempotent: the CAS's
-    `AND status = 'RUNNING'` means a redelivered/duplicate check is a
-    harmless no-op once the run has already completed. Cheap even at
-    scale - ix_messages_run_status makes this a single-partition indexed
-    lookup, not a table scan (messages is HASH-partitioned by
-    campaign_run_id).
-    """
-    still_pending = db.execute(
-        text("""
-            SELECT count(*) FROM campaign.messages
-            WHERE campaign_run_id = :id AND status = ANY(:statuses)
-        """),
-        {"id": campaign_run_id, "statuses": list(NON_TERMINAL_MESSAGE_STATUSES)},
-    ).scalar_one()
-    if still_pending > 0:
+def run_status_counts(db: Session, campaign_run_id: int) -> dict[str, int]:
+    rows = db.execute(
+        text("SELECT status, count(*) AS n FROM campaign.messages WHERE campaign_run_id = :id GROUP BY status"),
+        {"id": campaign_run_id},
+    ).all()
+    return {r.status: r.n for r in rows}
+
+
+def has_pending_messages(db: Session, campaign_run_id: int) -> bool:
+    """EXISTS probe per non-terminal status on ix_messages_run_status - a
+    handful of index lookups, independent of run size (replaces the
+    count(*) per message event)."""
+    return bool(
+        db.execute(
+            text("""
+                SELECT EXISTS (
+                    SELECT 1 FROM campaign.messages
+                    WHERE campaign_run_id = :id AND status = ANY(:statuses)
+                )
+            """),
+            {"id": campaign_run_id, "statuses": list(NON_TERMINAL_MESSAGE_STATUSES)},
+        ).scalar()
+    )
+
+
+def check_and_complete_run(db: Session, campaign_run_id: int, *, force: bool = False) -> bool:
+    """RUNNING -> COMPLETED once no message is CREATED/QUEUED/SUBMITTING/
+    RETRYING. Idempotent (CAS on status). Stores reconciled per-status
+    totals in campaign_runs.stats and emits one run.completed event."""
+    if has_pending_messages(db, campaign_run_id):
+        db.rollback()
         return False
-
+    counts = run_status_counts(db, campaign_run_id)
+    total = sum(counts.values())
+    stats = {"message_status_counts": counts, "messages_total": total,
+             "reconciled": sum(counts.get(s, 0) for s in TERMINAL_MESSAGE_STATUSES) == total}
     result = db.execute(
         text("""
-            UPDATE campaign.campaign_runs SET status = 'COMPLETED', completed_at = now(), updated_at = now()
+            UPDATE campaign.campaign_runs
+            SET status = 'COMPLETED', completed_at = now(), updated_at = now(),
+                stats = COALESCE(stats, '{}'::jsonb) || CAST(:stats AS jsonb)
             WHERE id = :id AND status = 'RUNNING'
         """),
-        {"id": campaign_run_id},
+        {"id": campaign_run_id, "stats": _json(stats)},
     )
     if result.rowcount > 0:
         write_event(
@@ -299,150 +398,270 @@ def check_and_complete_run(db: Session, campaign_run_id: int) -> bool:
             aggregate_type="campaign_run",
             aggregate_id=str(campaign_run_id),
             event_type="run.completed",
-            payload={"campaign_run_id": campaign_run_id},
+            payload={"campaign_run_id": campaign_run_id, **stats},
             kafka_topic="campaign.analytics.events",
             kafka_key=str(campaign_run_id),
         )
+        logger.info("dispatch.run_completed", campaign_run_id=campaign_run_id, **{"total": total})
+        metrics.incr("runs:completed")
     db.commit()
     return result.rowcount > 0
 
 
-def _retry_backoff(attempt_count: int) -> datetime:
-    seconds = min(30 * (2 ** max(attempt_count - 1, 0)), 300)
-    return datetime.now(timezone.utc) + timedelta(seconds=seconds)
+def _json(obj) -> str:
+    import json
+
+    return json.dumps(obj)
 
 
-def _max_attempts(db: Session, channel: str) -> int:
-    row = db.execute(
-        text("SELECT default_retry_policy FROM campaign.channel_configs WHERE channel = :c"), {"c": channel}
-    ).first()
-    if row and row.default_retry_policy:
-        return int(row.default_retry_policy.get("max_attempts", DEFAULT_MAX_ATTEMPTS))
-    return DEFAULT_MAX_ATTEMPTS
+# ===========================================================================
+# Submission attempt: suppress / claim / outcome
+# ===========================================================================
 
 
-def process_dispatch_message(
-    db: Session,
-    *,
-    message_id: int,
-    campaign_run_id: int,
-    channel: str,
-    text_body: str | None,
-    sender_id: str,
-) -> str | None:
-    """Called by a dispatch worker for one consumed Kafka dispatch command.
-    Returns the resulting message status, or None if this delivery was a
-    no-op (already handled, or the run isn't RUNNING - e.g. paused/
-    cancelled between publish and consume)."""
-    if not acquire_blocking(channel, max_wait_seconds=5.0):
-        # Ceiling saturated and no slot opened in time - leave the message
-        # QUEUED and do not commit the Kafka offset, so this exact
-        # delivery is retried on the next poll (same at-least-once +
-        # don't-commit-until-done pattern used throughout this codebase).
-        raise TimeoutError(f"no rate-limit slot available for channel {channel}")
-
-    claimed = db.execute(
+def suppress_messages(db: Session, campaign_run_id: int, items: list[tuple[int, str]]) -> int:
+    """Pre-submission eligibility failures: QUEUED -> SUPPRESSED (CAS) with
+    the reason; no limiter capacity is consumed. Emits one outbox event
+    for completion tracking. Caller commits."""
+    if not items:
+        return 0
+    ids = [i for i, _ in items]
+    reasons = [r for _, r in items]
+    n = db.execute(
         text("""
             UPDATE campaign.messages m
-            SET status = 'SUBMITTING', attempt_count = attempt_count + 1, updated_at = now()
+            SET status = 'SUPPRESSED', suppression_reason = k.reason, updated_at = now()
+            FROM unnest(CAST(:ids AS bigint[]), CAST(:reasons AS text[])) AS k(id, reason)
+            WHERE m.campaign_run_id = :rid AND m.id = k.id AND m.status = 'QUEUED'
+        """),
+        {"rid": campaign_run_id, "ids": ids, "reasons": reasons},
+    ).rowcount
+    if n:
+        write_event(
+            db,
+            aggregate_type="campaign_run",
+            aggregate_id=str(campaign_run_id),
+            event_type="message.batch_outcome",
+            payload={"campaign_run_id": campaign_run_id, "status": "SUPPRESSED", "count": n},
+            kafka_topic="campaign.message-events",
+            kafka_key=str(campaign_run_id),
+        )
+    return n
+
+
+@dataclass(frozen=True, slots=True)
+class Claim:
+    message_id: int
+    campaign_run_id: int
+    customer_msisdn: str
+    attempt_number: int
+    claim_token: str
+    claimed_by: str
+
+
+def claim_message(db: Session, *, message_id: int, campaign_run_id: int, worker_id: str) -> Claim | None:
+    """Short transaction: QUEUED -> SUBMITTING with a unique claim token,
+    COMMITTED before the gateway request (D-1). Returns None if the message
+    is not claimable (already handled, cancelled, or run not RUNNING)."""
+    token = str(uuid.uuid4())
+    row = db.execute(
+        text("""
+            UPDATE campaign.messages m
+            SET status = 'SUBMITTING', attempt_count = m.attempt_count + 1, claim_token = CAST(:tok AS uuid),
+                claimed_at = now(), claimed_by = :worker, updated_at = now()
             FROM campaign.campaign_runs r
-            WHERE m.id = :mid AND m.campaign_run_id = :rid
+            WHERE m.campaign_run_id = :rid AND m.id = :mid
               AND r.id = m.campaign_run_id
               AND m.status = 'QUEUED' AND r.status = 'RUNNING'
             RETURNING m.customer_msisdn, m.attempt_count
         """),
-        {"mid": message_id, "rid": campaign_run_id},
+        {"mid": message_id, "rid": campaign_run_id, "tok": token, "worker": worker_id},
     ).first()
-    if claimed is None:
-        logger.info("dispatch.claim_skipped", message_id=message_id, campaign_run_id=campaign_run_id)
-        db.commit()
+    db.commit()
+    if row is None:
         return None
+    return Claim(message_id, campaign_run_id, row.customer_msisdn, row.attempt_count, token, worker_id)
 
-    result = kannel.send(to_msisdn=claimed.customer_msisdn, text=text_body or "", sender_id=sender_id)
 
-    # message_attempts.outcome is a coarse 3-way audit signal (SENT/FAILED/
-    # AMBIGUOUS per the schema's CHECK constraint) - the finer-grained
-    # DispatchOutcome (which distinguishes permanent vs. transient failure
-    # for retry purposes) drives messages.status below instead.
-    attempt_outcome = {
-        kannel.DispatchOutcome.SENT: "SENT",
-        kannel.DispatchOutcome.FAILED_PERMANENT: "FAILED",
-        kannel.DispatchOutcome.FAILED_TRANSIENT: "FAILED",
-        kannel.DispatchOutcome.FAILED_UNCONFIRMED: "AMBIGUOUS",
-    }[result.outcome]
+def retry_backoff_seconds(attempt_count: int) -> int:
+    return min(30 * (2 ** max(attempt_count - 1, 0)), settings.retry_max_backoff_seconds)
 
+
+_max_attempts_cache: dict[str, tuple[float, int]] = {}
+
+
+def max_attempts(db: Session, channel: str) -> int:
+    import time
+
+    hit = _max_attempts_cache.get(channel)
+    if hit and time.time() - hit[0] < 60:
+        return hit[1]
+    row = db.execute(
+        text("SELECT default_retry_policy FROM campaign.channel_configs WHERE channel = :c"), {"c": channel}
+    ).first()
+    value = DEFAULT_MAX_ATTEMPTS
+    if row and row.default_retry_policy:
+        value = int(row.default_retry_policy.get("max_attempts", DEFAULT_MAX_ATTEMPTS))
+    _max_attempts_cache[channel] = (time.time(), value)
+    return value
+
+
+_ATTEMPT_OUTCOME = {
+    DispatchOutcome.SENT: "SENT",
+    DispatchOutcome.FAILED_PERMANENT: "FAILED",
+    DispatchOutcome.FAILED_TRANSIENT: "FAILED",
+    DispatchOutcome.FAILED_UNCONFIRMED: "AMBIGUOUS",
+}
+
+
+def decide_status(outcome: DispatchOutcome, attempt_number: int, max_attempts_: int) -> tuple[str, int | None]:
+    """Returns (new status, retry delay seconds or None)."""
+    if outcome == DispatchOutcome.SENT:
+        return "SENT", None
+    if outcome == DispatchOutcome.FAILED_PERMANENT:
+        return "DEAD", None
+    if outcome == DispatchOutcome.FAILED_TRANSIENT:
+        if attempt_number >= max_attempts_:
+            return "DEAD", None
+        return "RETRYING", retry_backoff_seconds(attempt_number)
+    return "FAILED_UNCONFIRMED", None
+
+
+def record_cooldown(db: Session, *, msisdn: str, category: str, days: int, campaign_run_id: int, channel: str,
+                    outcome: str) -> None:
+    """Upsert, idempotent on replay: cooldown_until only ever moves forward.
+    Written in the same transaction as the outcome (E-1)."""
+    if days <= 0:
+        return
+    db.execute(
+        text("""
+            INSERT INTO campaign.cooldown_state
+                (customer_msisdn, campaign_category, cooldown_until, last_campaign_run_id, last_channel,
+                 last_outcome, updated_at)
+            VALUES (:msisdn, :cat, now() + make_interval(days => :days), :rid, :channel, :outcome, now())
+            ON CONFLICT (customer_msisdn, campaign_category) DO UPDATE
+            SET cooldown_until = GREATEST(campaign.cooldown_state.cooldown_until, EXCLUDED.cooldown_until),
+                last_campaign_run_id = EXCLUDED.last_campaign_run_id,
+                last_channel = EXCLUDED.last_channel,
+                last_outcome = EXCLUDED.last_outcome,
+                updated_at = now()
+        """),
+        {"msisdn": msisdn, "cat": category, "days": days, "rid": campaign_run_id, "channel": channel,
+         "outcome": outcome},
+    )
+
+
+def record_outcome(
+    db: Session,
+    *,
+    claim: Claim,
+    channel: str,
+    result: kannel.KannelResult,
+    cooldown_category: str | None,
+    cooldown_days: int,
+    is_staff: bool,
+) -> str | None:
+    """Separate, idempotent outcome transaction (guarded by claim_token).
+    Returns the new status, or None when the claim was already resolved by
+    recovery (stale worker) - then the outcome is kept as audit evidence
+    only and the recovery decision stands."""
+    new_status, retry_in = decide_status(result.outcome, claim.attempt_number, max_attempts(db, channel))
+    next_attempt_at = datetime.now(timezone.utc) + timedelta(seconds=retry_in) if retry_in else None
+    updated = db.execute(
+        text("""
+            UPDATE campaign.messages
+            SET status = :status, next_attempt_at = :next_attempt_at, last_outcome = :detail,
+                last_error = :error, updated_at = now()
+            WHERE campaign_run_id = :rid AND id = :mid
+              AND status = 'SUBMITTING' AND claim_token = CAST(:tok AS uuid)
+            RETURNING id
+        """),
+        {
+            "status": new_status,
+            "next_attempt_at": next_attempt_at,
+            "detail": result.detail.value,
+            "error": None if new_status == "SENT" else (result.response_body or "")[:300],
+            "rid": claim.campaign_run_id,
+            "mid": claim.message_id,
+            "tok": claim.claim_token,
+        },
+    ).first()
+    stale = updated is None
     db.execute(
         text("""
             INSERT INTO campaign.message_attempts
-                (campaign_run_id, message_id, attempt_number, kannel_port, http_status,
-                 kannel_response_body, outcome)
-            VALUES (:rid, :mid, :attempt, :port, :http_status, :body, :outcome)
+                (campaign_run_id, message_id, attempt_number, kannel_port, http_status, kannel_response_body,
+                 outcome, claim_token, worker_id, outcome_detail, latency_ms)
+            VALUES (:rid, :mid, :attempt, :port, :http_status, :body, :outcome, CAST(:tok AS uuid), :worker,
+                    :detail, :latency)
         """),
         {
-            "rid": campaign_run_id,
-            "mid": message_id,
-            "attempt": claimed.attempt_count,
+            "rid": claim.campaign_run_id,
+            "mid": claim.message_id,
+            "attempt": claim.attempt_number,
             "port": result.kannel_port,
             "http_status": result.http_status,
             "body": result.response_body,
-            "outcome": attempt_outcome,
+            "outcome": _ATTEMPT_OUTCOME[result.outcome],
+            "tok": claim.claim_token,
+            "worker": claim.claimed_by,
+            "detail": ("STALE_" if stale else "") + result.detail.value,
+            "latency": result.latency_ms,
         },
     )
+    if stale:
+        db.commit()
+        logger.warning("dispatch.stale_outcome_ignored", message_id=claim.message_id,
+                       campaign_run_id=claim.campaign_run_id, detail=result.detail.value)
+        metrics.incr("dispatch:stale_outcomes")
+        return None
 
-    if result.outcome == kannel.DispatchOutcome.SENT:
-        new_status, next_attempt_at = "SENT", None
-    elif result.outcome == kannel.DispatchOutcome.FAILED_PERMANENT:
-        new_status, next_attempt_at = "DEAD", None
-    elif result.outcome == kannel.DispatchOutcome.FAILED_TRANSIENT:
-        if claimed.attempt_count >= _max_attempts(db, channel):
-            new_status, next_attempt_at = "DEAD", None
-        else:
-            new_status, next_attempt_at = "RETRYING", _retry_backoff(claimed.attempt_count)
-    else:
-        new_status, next_attempt_at = "FAILED_UNCONFIRMED", None
-
-    db.execute(
-        text("""
-            UPDATE campaign.messages SET status = :status, next_attempt_at = :next_attempt_at, updated_at = now()
-            WHERE id = :id AND campaign_run_id = :rid
-        """),
-        {"status": new_status, "next_attempt_at": next_attempt_at, "id": message_id, "rid": campaign_run_id},
-    )
+    if new_status in CONTACTED_STATUSES and not is_staff:
+        record_cooldown(
+            db, msisdn=claim.customer_msisdn, category=elig.cooldown_category(cooldown_category), days=cooldown_days,
+            campaign_run_id=claim.campaign_run_id, channel=channel, outcome=new_status,
+        )
 
     write_event(
         db,
         aggregate_type="message",
-        aggregate_id=str(message_id),
+        aggregate_id=str(claim.message_id),
         event_type="message.attempt_outcome",
         payload={
-            "message_id": message_id,
-            "campaign_run_id": campaign_run_id,
-            "customer_msisdn": claimed.customer_msisdn,
+            "message_id": claim.message_id,
+            "campaign_run_id": claim.campaign_run_id,
             "channel": channel,
             "status": new_status,
             "outcome": result.outcome.value,
-            "attempt_count": claimed.attempt_count,
+            "detail": result.detail.value,
+            "attempt_count": claim.attempt_number,
         },
         kafka_topic="campaign.message-events",
-        kafka_key=str(message_id),
+        kafka_key=str(claim.campaign_run_id),
     )
-
     if new_status == "DEAD":
         write_event(
             db,
             aggregate_type="message",
-            aggregate_id=str(message_id),
+            aggregate_id=str(claim.message_id),
             event_type="message.dead_lettered",
             payload={
-                "message_id": message_id,
-                "campaign_run_id": campaign_run_id,
-                "customer_msisdn": claimed.customer_msisdn,
+                "message_id": claim.message_id,
+                "campaign_run_id": claim.campaign_run_id,
                 "channel": channel,
                 "final_outcome": result.outcome.value,
+                "detail": result.detail.value,
+                "attempts": claim.attempt_number,
             },
-            kafka_topic=f"{_dispatch_topic(channel)}.dlq",
-            kafka_key=claimed.customer_msisdn,
+            kafka_topic=f"{dispatch_topic(channel)}.dlq",
+            kafka_key=str(claim.message_id),
         )
-
     db.commit()
     return new_status
+
+
+def submit_claimed(claim: Claim, *, text_body: str | None, sender_id: str) -> kannel.KannelResult:
+    return kannel.send(to_msisdn=claim.customer_msisdn, text=text_body or "", sender_id=sender_id)
+
+
+GATEWAY_DETAIL_METRIC = {d: f"dispatch:detail:{d.value}" for d in GatewayDetail}

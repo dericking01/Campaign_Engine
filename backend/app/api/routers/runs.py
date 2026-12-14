@@ -23,8 +23,10 @@ class CampaignRunOut(BaseModel):
     campaign_id: int
     run_date: date
     status: str
+    status_reason: str | None = None
     started_at: datetime | None
     completed_at: datetime | None
+    stats: dict | None = None
 
     model_config = {"from_attributes": True}
 
@@ -105,7 +107,8 @@ def pause_run(
     part of their claim CAS (see app.services.dispatch_service.
     process_dispatch_message) - a still-QUEUED message for a paused run
     simply isn't claimed; in-flight SUBMITTING messages finish normally.
-    No customer state is lost (requirements doc §29)."""
+    No customer state is lost (requirements doc §29). RETRYING messages
+    wait until the run resumes."""
     if not _pause_run(db, run_id, actor_id=current_user.id):
         raise HTTPException(status.HTTP_409_CONFLICT, "run is not RUNNING")
     return {"detail": "Run paused."}
@@ -118,14 +121,48 @@ def resume_run(
     current_user: User = Depends(require_action(Action.CAMPAIGN_START_STOP)),
 ) -> dict:
     """PAUSED -> RUNNING, then republishes every still-QUEUED message for
-    this run back onto its dispatch topic - continues from exactly where
-    it left off, never restarts from zero."""
-    published = _resume_run(db, run_id, actor_id=current_user.id)
-    if published == 0:
-        existing = db.get(CampaignRun, run_id)
-        if existing is None or existing.status != "RUNNING":
-            raise HTTPException(status.HTTP_409_CONFLICT, "run is not PAUSED")
+    this run - continues from where it left off, never restarts. Refused
+    (409) while the subscriber projection the campaign relies on is stale."""
+    try:
+        published = _resume_run(db, run_id, actor_id=current_user.id)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    if published < 0:
+        raise HTTPException(status.HTTP_409_CONFLICT, "run is not PAUSED")
     return {"detail": f"Run resumed; {published} queued message(s) republished."}
+
+
+@router.post("/{run_id}/regenerate-audience")
+def regenerate_audience(
+    run_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_action(Action.CAMPAIGN_CONFIGURE)),
+) -> dict:
+    """Retries audience generation for a run that FAILED before any message
+    was created (e.g. refused because the subscriber projection was stale)."""
+    from sqlalchemy import text
+
+    from app.services.audit import write_audit_log
+    from app.services.outbox import write_event
+
+    ok = db.execute(
+        text("""
+            UPDATE campaign.campaign_runs SET status = 'PENDING', status_reason = NULL, updated_at = now()
+            WHERE id = :id AND status = 'FAILED'
+              AND NOT EXISTS (SELECT 1 FROM campaign.messages WHERE campaign_run_id = :id)
+              AND NOT EXISTS (SELECT 1 FROM campaign.audience_snapshots WHERE campaign_run_id = :id)
+        """),
+        {"id": run_id},
+    ).rowcount
+    if not ok:
+        db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, "only a FAILED run without audience/messages can be regenerated")
+    write_event(db, aggregate_type="campaign_run", aggregate_id=str(run_id), event_type="audience.generate_requested",
+                payload={"campaign_run_id": run_id}, kafka_topic="campaign.audience.events", kafka_key=str(run_id))
+    write_audit_log(db, actor_id=current_user.id, action="campaign_run.regenerate_audience",
+                    entity_type="campaign_run", entity_id=str(run_id))
+    db.commit()
+    return {"detail": "Audience regeneration requested."}
 
 
 @router.post("/{run_id}/stop")
@@ -134,9 +171,10 @@ def stop_run(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_action(Action.CAMPAIGN_START_STOP)),
 ) -> dict:
-    """RUNNING/PAUSED -> CANCELLED (terminal). Every not-yet-dispatched
-    message (CREATED/QUEUED/RETRYING) is marked CANCELLED; anything already
-    SUBMITTING/SENT/DEAD/FAILED_UNCONFIRMED is left as its real outcome."""
+    """READY/SCHEDULED/RUNNING/PAUSED -> CANCELLED (terminal). Every
+    not-yet-submitted message (CREATED/QUEUED/RETRYING) is CANCELLED;
+    in-flight SUBMITTING requests finish and record their real outcome.
+    Rotation reservations of customers never contacted are released."""
     if not _stop_run(db, run_id, actor_id=current_user.id):
-        raise HTTPException(status.HTTP_409_CONFLICT, "run is not RUNNING or PAUSED")
+        raise HTTPException(status.HTTP_409_CONFLICT, "run is not READY, SCHEDULED, RUNNING or PAUSED")
     return {"detail": "Run stopped."}
