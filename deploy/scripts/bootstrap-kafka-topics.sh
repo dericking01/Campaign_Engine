@@ -32,6 +32,9 @@ DLQ_TOPICS=(
   "campaign.dispatch.ivr.dlq"
   "campaign.dispatch.doctor.dlq"
   "campaign.message-events.dlq"
+  # Phase 2: every consumer dead-letters poison records after bounded retries.
+  "campaign.audience.events.dlq"
+  "campaign.analytics.events.dlq"
 )
 DLQ_RETENTION_MS=7776000000  # 90 days
 
