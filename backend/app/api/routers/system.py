@@ -153,3 +153,16 @@ def rate_limit_status(db: Session = Depends(get_db)) -> RateLimitStatusOut:
         global_current_tps=round(sum(attempts_by_channel.values()) / _RATE_WINDOW_SECONDS, 2),
         channels=channels,
     )
+
+
+@router.get("/metrics", dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))])
+def system_metrics(db: Session = Depends(get_db)) -> dict:
+    """Operational snapshot (Phase 2 §14): actual per-channel and global
+    TPS (per-second series from the dispatch workers), worker heartbeats,
+    counters (accepted/failed/ambiguous/suppressed, retries, DLQ, stale
+    outcomes, auth throttling), gauges (Kafka lag, outbox age, retry
+    backlog, in-flight claims), subscriber-projection freshness and the
+    progress of active runs. No MSISDNs or message content."""
+    from app.observability.snapshot import snapshot
+
+    return snapshot(db)

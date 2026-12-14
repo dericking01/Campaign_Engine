@@ -116,6 +116,21 @@ class Heartbeat:
             logger.warning("worker.heartbeat_failed", worker_type=self.worker_type)
 
 
+    def start_background(self) -> None:
+        """Beats from a daemon thread for workers whose unit of work can
+        legitimately block for many minutes (ingestion of a 17M-row file is
+        one long statement sequence). Liveness then means "process alive and
+        able to reach Redis"; callers annotate progress via beat(...)."""
+        import threading
+
+        def loop() -> None:
+            while True:
+                self.beat(force=True)
+                time.sleep(self.every)
+
+        threading.Thread(target=loop, name=f"heartbeat-{self.worker_type}", daemon=True).start()
+
+
 class RevokedDuringRetry(Exception):
     pass
 

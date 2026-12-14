@@ -75,7 +75,9 @@ def main() -> None:
         sys.exit(1)
 
     r = redis.Redis(host=settings.redis_host, port=settings.redis_port, db=settings.redis_db)
-    heartbeat_key = f"worker:heartbeat:{WORKER_TYPE}"
+    from app.workers.runtime import Heartbeat
+
+    hb = Heartbeat(WORKER_TYPE, every=0)
 
     # worker-rotation hosts the (idempotent, campaign-schema-only) RANGE
     # partition maintenance - see app.maintenance.partitions. Runs at start
@@ -89,8 +91,8 @@ def main() -> None:
     next_maintenance = 0.0
 
     while True:
-        r.set(heartbeat_key, str(int(time.time())), ex=60)
-        logger.info("worker.heartbeat")
+        hb.beat()
+        logger.debug("worker.heartbeat")
         if maintenance_enabled and time.time() >= next_maintenance:
             try:
                 from app.maintenance.partitions import run_and_log

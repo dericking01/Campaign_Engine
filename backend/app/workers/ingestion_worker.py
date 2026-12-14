@@ -24,6 +24,7 @@ from app.core.logging import configure_logging, get_logger
 from app.models.imports import Import
 from app.redis.locks import LockNotAcquired, distributed_lock
 from app.services.import_service import commit_import, stage_import
+from app.workers.runtime import Heartbeat
 
 settings = get_settings()
 configure_logging(settings.environment)
@@ -111,17 +112,16 @@ def run() -> None:
             # mid-way, leaving it unable to cleanly pick up the next
             # message. Raised generously (1h) rather than restructuring the
             # loop to poll(0) during processing, since ingestion work is
-            # fundamentally long-running. NOTE: this worker does not
-            # currently heartbeat into Redis during a long stage_import()
-            # call (real workers bypass app.workers.stub_runner's heartbeat
-            # loop entirely), so liveness monitoring can't yet distinguish
-            # "still streaming a large file" from "wedged" - flagged in
-            # docs/decisions.md as a follow-up.
+            # fundamentally long-running. Liveness comes from a background
+            # heartbeat thread (Phase 2), annotated with the import being
+            # processed.
             "max.poll.interval.ms": 3_600_000,
         }
     )
     consumer.subscribe([TOPIC])
     logger.info("ingestion_worker.start", topic=TOPIC)
+    hb = Heartbeat("ingestion")
+    hb.start_background()
 
     try:
         while True:
@@ -133,6 +133,7 @@ def run() -> None:
                 continue
 
             event = json.loads(msg.value())
+            hb.extra.update(busy_since=int(time.time()), event_type=event.get("event_type"))
             db = SessionLocal()
             try:
                 handle_event(db, event)
@@ -167,6 +168,8 @@ def run() -> None:
                 time.sleep(2)
             finally:
                 db.close()
+                hb.extra.pop("busy_since", None)
+                hb.extra.pop("event_type", None)
     finally:
         consumer.close()
 

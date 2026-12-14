@@ -34,6 +34,13 @@ x-worker-defaults: &worker-defaults
       condition: service_completed_successfully
   restart: unless-stopped
   networks: [stg-internal]
+  # Phase 2 §14: healthy while this container's own Redis heartbeat is fresh.
+  healthcheck:
+    test: ["CMD", "/opt/venv/bin/python", "-m", "app.scripts.worker_health", "--check"]
+    interval: 30s
+    timeout: 10s
+    retries: 3
+    start_period: 60s
   cpus: 0.5
   mem_limit: 512m
   logging: &logging
