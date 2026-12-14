@@ -56,7 +56,12 @@ services:
       # Superuser password: a staging-only value; aborts if the staging env file is not in use.
       POSTGRES_PASSWORD: ${STAGING_PG_SUPERUSER_PASSWORD:?run via deploy/staging/stagingctl.sh}
       TZ: Africa/Dar_es_Salaam
-    command: ["postgres", "-c", "shared_buffers=512MB", "-c", "max_connections=200", "-c", "timezone=Africa/Dar_es_Salaam"]
+    # Phase 2: sized for the 17M-row / 2.5M-message benchmarks; still hard-capped
+    # (cpus/mem_limit) so staging can never starve production containers on this host.
+    command: ["postgres", "-c", "shared_buffers=2GB", "-c", "max_connections=300",
+              "-c", "effective_cache_size=6GB", "-c", "work_mem=32MB", "-c", "maintenance_work_mem=512MB",
+              "-c", "max_wal_size=8GB", "-c", "checkpoint_timeout=15min",
+              "-c", "timezone=Africa/Dar_es_Salaam"]
     volumes:
       - pg_data:/var/lib/postgresql
       - ./deploy/staging/postgres-init:/docker-entrypoint-initdb.d:ro
@@ -67,9 +72,9 @@ services:
       retries: 20
     restart: unless-stopped
     networks: [stg-internal]
-    cpus: 2
-    mem_limit: 3g
-    shm_size: 256m
+    cpus: 6
+    mem_limit: 8g
+    shm_size: 1g
     logging: *logging
 
   redis:
@@ -139,8 +144,9 @@ services:
     volumes: [mock_kannel_data:/data]
     restart: unless-stopped
     networks: [stg-internal]
-    cpus: 0.5
-    mem_limit: 256m
+    # Phase 2: must not be the bottleneck at the 200 TPS global ceiling.
+    cpus: 1.5
+    mem_limit: 1g
     logging: *logging
 
   migrate:
@@ -206,9 +212,12 @@ services:
     <<: [*worker-defaults, *import-storage-volumes]
     build: { context: ., dockerfile: deploy/docker/Dockerfile.worker }
     environment: { WORKER_TYPE: ingestion }
+    cpus: 2
+    mem_limit: 2g
   worker-audience:
     <<: *worker-defaults
     environment: { WORKER_TYPE: audience }
+    mem_limit: 1g
   worker-rotation:
     <<: *worker-defaults
     environment: { WORKER_TYPE: rotation }
@@ -221,12 +230,24 @@ services:
   worker-dispatch-sms:
     <<: *worker-defaults
     environment: { WORKER_TYPE: dispatch-sms }
+    cpus: 1
+    mem_limit: 768m
+    # in-flight submissions finish and record their outcome before exit
+    stop_grace_period: 45s
   worker-dispatch-ivr:
     <<: *worker-defaults
     environment: { WORKER_TYPE: dispatch-ivr }
+    cpus: 1
+    mem_limit: 768m
+    # in-flight submissions finish and record their outcome before exit
+    stop_grace_period: 45s
   worker-dispatch-doctor:
     <<: *worker-defaults
     environment: { WORKER_TYPE: dispatch-doctor }
+    cpus: 1
+    mem_limit: 768m
+    # in-flight submissions finish and record their outcome before exit
+    stop_grace_period: 45s
   worker-message-events:
     <<: *worker-defaults
     environment: { WORKER_TYPE: message-events }
