@@ -242,6 +242,40 @@ restore_test() {
      select 'events_partitions', count(*)::text from pg_inherits where inhparent='campaign.events'::regclass"
 }
 
+# --- Phase 2: disposable scratch databases (fresh-install migration checks + integration tests) ---
+ip_of() { docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$PROJECT-$1-1"; }
+
+scratchdb() {
+  local name="${1:?db name}" pw; pw=$(val STAGING_PG_SUPERUSER_PASSWORD)
+  [[ "$name" =~ ^[a-z_][a-z0-9_]*$ && "$name" != afyacall && "$name" != postgres ]] || die "invalid scratch db name: $name"
+  dc exec -T -e PGPASSWORD="$pw" postgres sh -c "dropdb -U postgres --if-exists --force $name && createdb -U postgres $name"
+  # Same SQL as postgres-init (role already exists cluster-wide) -> least-privilege campaign_app + external schemas.
+  sed -n "/<<'SQL'/,/^SQL\$/p" "$ROOT/deploy/staging/postgres-init/01-external-schemas.sh" | sed '1d;$d' \
+    | sed -e "s/^ALTER DATABASE afyacall /ALTER DATABASE $name /" -e '/^CREATE ROLE campaign_app/d' -e '/^ALTER ROLE campaign_app/d' \
+    | dc exec -T -e PGPASSWORD="$pw" postgres psql -q -v ON_ERROR_STOP=1 -U postgres -d "$name" >/dev/null
+  echo "scratch database $name created (campaign_app least privilege, external schemas mirrored)"
+}
+
+host_env() {  # env for running backend code from the host venv against staging (never production)
+  export ENVIRONMENT=staging POSTGRES_HOST="$(ip_of postgres)" POSTGRES_PORT=5432 POSTGRES_DB="${1:?db}" \
+    POSTGRES_USER=campaign_app POSTGRES_PASSWORD="$(val CAMPAIGN_APP_DB_PASSWORD)" \
+    REDIS_HOST="$(ip_of redis)" REDIS_DB="${ITEST_REDIS_DB:-0}" JWT_SECRET_KEY="host-run-staging-only" \
+    KANNEL_HOST="$(ip_of mock-kannel)" KANNEL_PORTS=13013,13014,13015 \
+    KANNEL_USERNAME="$(val KANNEL_USERNAME)" KANNEL_PASSWORD="$(val KANNEL_PASSWORD)"
+  [[ "$POSTGRES_HOST" == 10.250.250.* ]] || die "staging postgres not found on the isolated network"
+}
+
+migrate_db() {
+  local name="${1:?db name}" target="${2:-head}"
+  ( host_env "$name"; cd "$ROOT/backend" && .venv/bin/python -m alembic upgrade "$target" )
+}
+
+itest() {
+  scratchdb itest
+  migrate_db itest head
+  ( host_env itest; export ITEST_REDIS_DB=9 REDIS_DB=9 ITEST=1 ITEST_PG_SUPERUSER_PASSWORD="$(val STAGING_PG_SUPERUSER_PASSWORD)"; cd "$ROOT/backend" && .venv/bin/python -m pytest -q tests/integration "$@" )
+}
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
   init-env) init_env ;;
@@ -260,6 +294,9 @@ case "$cmd" in
   mock-reset) mock_admin POST /admin/reset '{}' ;;
   backup) backup ;;
   restore-test) restore_test "$@" ;;
+  scratchdb) guard; scratchdb "$@" ;;
+  migrate-db) guard; migrate_db "$@" ;;
+  itest) guard; itest "$@" ;;
   logs) dc logs -f --tail=100 "$@" ;;
   stop) dc stop ;;
   start) guard; dc start ;;
