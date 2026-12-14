@@ -77,9 +77,28 @@ def main() -> None:
     r = redis.Redis(host=settings.redis_host, port=settings.redis_port, db=settings.redis_db)
     heartbeat_key = f"worker:heartbeat:{WORKER_TYPE}"
 
+    # worker-rotation hosts the (idempotent, campaign-schema-only) RANGE
+    # partition maintenance - see app.maintenance.partitions. Runs at start
+    # and then every PARTITION_MAINTENANCE_INTERVAL_SECONDS; a failure is
+    # logged at error level, recorded in Redis (maintenance:partitions) and
+    # surfaces as an unhealthy container via the --check healthcheck.
+    maintenance_enabled = WORKER_TYPE == "rotation" and os.environ.get(
+        "PARTITION_MAINTENANCE_ENABLED", "true"
+    ).lower() == "true"
+    maintenance_interval = int(os.environ.get("PARTITION_MAINTENANCE_INTERVAL_SECONDS", "21600"))
+    next_maintenance = 0.0
+
     while True:
         r.set(heartbeat_key, str(int(time.time())), ex=60)
         logger.info("worker.heartbeat")
+        if maintenance_enabled and time.time() >= next_maintenance:
+            try:
+                from app.maintenance.partitions import run_and_log
+
+                run_and_log(engine, r)
+            except Exception:
+                logger.exception("partitions.maintenance_crashed")
+            next_maintenance = time.time() + maintenance_interval
         time.sleep(15)
 
 
