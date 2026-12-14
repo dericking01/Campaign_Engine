@@ -54,6 +54,15 @@ def get_current_user(
     return user
 
 
+def get_current_session_token(
+    token: str | None = Depends(oauth2_scheme),
+    _user: User = Depends(get_current_user),
+) -> str:
+    """The `sid` of the (already validated) current session."""
+    payload = decode_access_token(token) or {}
+    return payload["sid"]
+
+
 def require_action(action: Action) -> Callable[[User], User]:
     """FastAPI dependency factory: 403s unless the current user's role permits `action`.
 

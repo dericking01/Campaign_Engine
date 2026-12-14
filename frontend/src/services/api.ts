@@ -327,3 +327,20 @@ export async function verifyLoginOtp(pendingToken: string, code: string, remembe
   }
   setToken(data.access_token, remember);
 }
+
+// Server-side logout: revokes the session so the token stops working
+// immediately, not only in this browser. Best effort - a network failure
+// or an already-expired session (401) must never block signing out
+// locally, and must not trigger the AUTH_EXPIRED broadcast.
+export async function logoutSession(token: string | null): Promise<void> {
+  if (!token) return;
+  try {
+    await fetch(`${API_PREFIX}/auth/logout`, {
+      method: "POST",
+      headers: { Accept: "application/json", Authorization: `Bearer ${token}` },
+      keepalive: true,
+    });
+  } catch {
+    /* signed out locally regardless */
+  }
+}

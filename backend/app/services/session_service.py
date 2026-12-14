@@ -6,7 +6,7 @@ revoked; the JWT's `sid` claim is what ties a request back to its row.
 
 import re
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 from sqlalchemy.orm import Session
 
@@ -71,3 +71,17 @@ def touch_session(db: Session, session_token: str) -> UserSession | None:
 def revoke_session(db: Session, session_token: str) -> None:
     db.query(UserSession).filter(UserSession.session_token == session_token).update({"revoked_at": datetime.now(timezone.utc)})
     db.flush()
+
+
+def revoke_user_sessions(db: Session, user_id: int, *, except_token: str | None = None) -> int:
+    """Revokes every live session of a user (password change keeps the
+    session that made the change; a reset or deactivation keeps none).
+    Returns how many were revoked."""
+    q = db.query(UserSession).filter(
+        UserSession.user_id == user_id, UserSession.revoked_at.is_(None)
+    )
+    if except_token:
+        q = q.filter(UserSession.session_token != except_token)
+    n = q.update({"revoked_at": datetime.now(UTC)}, synchronize_session=False)
+    db.flush()
+    return n

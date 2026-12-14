@@ -2,7 +2,7 @@
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { api, login as apiLogin, verifyLoginOtp as apiVerifyLoginOtp } from "@/services/api";
+import { api, login as apiLogin, logoutSession, verifyLoginOtp as apiVerifyLoginOtp } from "@/services/api";
 import { clearToken, getToken } from "@/services/tokenStorage";
 import type { CurrentUser, LoginResult } from "@/types";
 import { AUTH_EXPIRED_EVENT } from "./constants";
@@ -164,6 +164,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }
 
   function logout() {
+    void logoutSession(getToken());
     clearToken();
     setUser(null);
     router.push("/login");
