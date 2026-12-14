@@ -41,9 +41,9 @@ MIN_PASSWORD_LENGTH = 8  # same rule as app.api.routers.auth password change/res
 # Sender IDs per docs/decisions.md and migration 0006 (DOCTOR is "AFYACALL",
 # matching legacy drmaster.php); TPS comes from the env-configured split.
 CHANNELS = [
-    ("SMS", "15723", settings.sms_tps_allocation),
-    ("IVR", "15723", settings.ivr_tps_allocation),
-    ("DOCTOR", "AFYACALL", settings.doctor_tps_allocation),
+    ("SMS", "15723", settings.seed_sms_tps_allocation),
+    ("IVR", "15723", settings.seed_ivr_tps_allocation),
+    ("DOCTOR", "AFYACALL", settings.seed_doctor_tps_allocation),
 ]
 
 

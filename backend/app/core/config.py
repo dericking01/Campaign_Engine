@@ -45,11 +45,47 @@ class Settings(BaseSettings):
     def kannel_port_list(self) -> list[int]:
         return [int(p) for p in self.kannel_ports.split(",") if p]
 
-    # --- Global rate limit (hard constraint: SMS + IVR + Doctor <= this, combined) ---
+    # --- Kannel HTTP client (persistent pooled connections, Phase 2) ---
+    kannel_connect_timeout_seconds: float = 2.0
+    kannel_read_timeout_seconds: float = 8.0
+    kannel_max_connections: int = 64
+    # Keep-alive reuse is on by default; set false if the gateway closes idle
+    # connections aggressively (a reused-but-dead connection is an ambiguous
+    # outcome, so it must not happen routinely) - see docs/architecture.md.
+    kannel_keepalive: bool = True
+    kannel_keepalive_expiry_seconds: float = 4.0
+
+    # --- Global rate limit: the hard combined ceiling (env is its single source).
+    # Per-channel allocations have exactly one source too: the
+    # campaign.channel_configs.tps_allocation column (see app.redis.ratelimit).
+    # The old SMS/IVR/DOCTOR_TPS_ALLOCATION env vars only seed channel_configs
+    # on a brand-new install (app.scripts.bootstrap); they are not read at runtime.
     global_tps_limit: int = 200
-    sms_tps_allocation: int = 140
-    ivr_tps_allocation: int = 40
-    doctor_tps_allocation: int = 20
+    seed_sms_tps_allocation: int = 140
+    seed_ivr_tps_allocation: int = 40
+    seed_doctor_tps_allocation: int = 20
+
+    # --- Dispatch / recovery (Phase 2) ---
+    dispatch_concurrency: int = 8  # in-flight gateway requests per dispatch worker process
+    dispatch_batch_size: int = 200  # Kafka records fetched per batch
+    dispatch_ratelimit_max_wait_seconds: float = 5.0
+    # A SUBMITTING claim older than this is presumed abandoned (worker crash) and
+    # resolved to FAILED_UNCONFIRMED - must exceed the worst-case
+    # rate-limit wait + connect + read timeout of one attempt by a wide margin.
+    dispatch_claim_expiry_seconds: int = 120
+    # A QUEUED message of a RUNNING run is "stranded" (its dispatch command was
+    # lost) only if it is older than this AND every command published before it
+    # was already consumed - see app.services.recovery_service.
+    stranded_queued_threshold_seconds: int = 600
+    recovery_interval_seconds: int = 30
+    retry_max_backoff_seconds: int = 300
+    completion_check_min_interval_seconds: float = 5.0
+
+    # --- Eligibility (Phase 2) ---
+    # Fail closed (no audience generation / no submission) when the subscriber
+    # projection is older than this or has never been synced successfully.
+    subscription_projection_max_age_hours: float = 48.0
+    eligibility_fail_closed_when_stale: bool = True
 
     # --- Auth ---
     jwt_secret_key: str
@@ -74,6 +110,19 @@ class Settings(BaseSettings):
     super_email: str | None = None
     super_password: str | None = None
     super_phone: str | None = None
+
+    # --- Auth hardening (Phase 2) ---
+    # Comma-separated CIDRs of reverse proxies allowed to set X-Real-IP /
+    # X-Forwarded-For. Empty = trust no proxy header (use the socket peer).
+    trusted_proxy_cidrs: str = ""
+    login_max_failures_per_identifier: int = 5
+    login_identifier_window_minutes: int = 15
+    login_max_attempts_per_ip: int = 30
+    login_ip_window_minutes: int = 15
+    otp_max_requests_per_user: int = 5
+    otp_request_window_minutes: int = 15
+    otp_verify_max_per_ip: int = 30
+    otp_verify_ip_window_minutes: int = 15
 
     # --- Portal link included in welcome/reset SMS ---
     portal_url: str = "https://simba.afyacall.co.tz"
