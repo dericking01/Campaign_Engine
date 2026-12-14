@@ -24,3 +24,7 @@ out/
 *.key
 *.crt
 !deploy/nginx/**/*.example
+
+# Staging (Phase 1): template is tracked, real file and generated fixtures are not
+!.env.staging.example
+deploy/staging/fixtures/out/
