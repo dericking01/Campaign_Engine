@@ -288,13 +288,56 @@ port: `5674:443`, exactly as specified.
 
 ## Nginx
 
-`simba.afyacall.co.tz`, TLS terminated with the real existing wildcard cert
-at `/home/derrick/afyacall/afyacall.co.tz.{crt,key}` (confirmed present),
-mounted read-only. Port 80 redirect block is present in the config for
+`simba.afyacall.co.tz`, TLS terminated with the wildcard cert from
+`/home/derrick/afyacall/` (mounted read-only at `/etc/nginx/certs`). Since
+the 2026-12 renewal (revival Phase 1) nginx serves
+`afyacall.co.tz.fullchain-2027-06.crt` = leaf + `GoGetSSL RSA DV SSL CA 2`
+intermediate (valid to 2027-06-09) with the unchanged key
+`afyacall.co.tz.key`; the old leaf-only file is left in place for rollback.
+The config file is a single-file bind mount, so edit it **in place**
+(preserve the inode) and `nginx -t && nginx -s reload` inside the container. Port 80 redirect block is present in the config for
 completeness but not published to the host (only `5674:443` was specified;
 publishing 80 as well is a one-line change if the network edge needs it).
 `client_max_body_size` raised for large CSV/TXT uploads; `proxy_buffering
 off` on `/api/` to avoid buffering issues on async/long-poll endpoints.
+
+## Revival Phase 1 (2026-12-14) — operations additions
+
+Facts corrected during the revival: the shared database is **PostgreSQL 18.6**
+(not 12.x); `campaign_app` is currently a SUPERUSER (an owner-accepted
+exception to the least-privilege design — staging keeps the intended
+least-privilege grants from `deploy/scripts/bootstrap_db.sh`); the `campaign`
+schema is part of the `non_billing_pub` logical publication
+(`publish_via_partition_root = true`) replicated to `192.168.1.10`.
+
+- **Partition maintenance** — `app.maintenance.partitions` keeps the RANGE
+  tables (`events` weekly; `message_attempts`, `audit_logs` monthly) covered
+  ≥ 180 days ahead using the exact 0001 strategy (anchors, naming, local
+  midnight bounds). Idempotent, create-only, campaign schema only, one short
+  transaction per partition (`lock_timeout 3s`, `statement_timeout 30s`),
+  refuses to create a partition whose range already has rows in the DEFAULT
+  partition. Runs inside `worker-rotation` at start and every
+  `PARTITION_MAINTENANCE_INTERVAL_SECONDS` (default 6 h); failures are logged
+  at error level (`partitions.maintenance_failed`), recorded in Redis key
+  `maintenance:partitions`, and make `worker-rotation` unhealthy through its
+  `python -m app.scripts.maintain_partitions --check` healthcheck. Because the
+  publication publishes via the partition root, new partitions need no change
+  on the subscriber.
+- **Logging** — structlog now renders tracebacks (`format_exc_info`) and runs
+  `app.core.redaction.redaction_processor` last: credentials in `key=value`,
+  URL query strings and `scheme://user:pass@` forms are replaced by `***`,
+  canonical MSISDNs are masked to `255XXX******`. The Kannel client redacts
+  exception text before it is logged or stored in `message_attempts.response_body`.
+- **Backups** — `deploy/scripts/backup_campaign_schema.sh` (read-only
+  `pg_dump -n campaign` + Alembic version + config snapshot, 0600). It covers
+  only the campaign schema; whole-database backup/PITR is the DB owner's
+  responsibility (no WAL archiving was found on 2026-12-14).
+- **Staging** — a fully isolated copy of the stack (`docker-compose.staging.yml`,
+  project `campaign-engine-staging`, driven only via
+  `deploy/staging/stagingctl.sh`): own PostgreSQL 18 / Kafka / Redis /
+  volumes, a mock Kannel, synthetic fixtures, an `internal: true` network plus
+  host iptables rules (tag `campaign-engine-staging-isolation`), portal on
+  `127.0.0.1:5675` only. Details: `reports/campaign-engine/PHASE_1_STAGING_ENVIRONMENT.md`.
 
 ## Repository structure
 
@@ -306,10 +349,13 @@ afyacall-campaign-engine/
   backend/migrations/          # Alembic; 0001 creates the full schema
   backend/tests/
   frontend/src/{app,components,features,services,hooks,types}
+  backend/app/maintenance/     # partition maintenance (revival Phase 1)
   deploy/{nginx,docker,scripts}
+  deploy/staging/{mock-kannel,postgres-init,fixtures,nginx}, stagingctl.sh, smoke_test.py
   docs/
-  docker-compose.yml
-  .env / .env.example
+  docker-compose.yml           # production (project campaign-engine)
+  docker-compose.staging.yml   # isolated staging (project campaign-engine-staging)
+  .env / .env.example / .env.staging.example
 ```
 
 ## Phased roadmap

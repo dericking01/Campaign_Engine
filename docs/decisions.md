@@ -1092,7 +1092,7 @@ uneditable from the portal. Replaced with two tables, `campaign.roles`
     `PHONE_RE = ^255[0-9]{9}$` decides server-side whether to look the
     row up by `User.phone` or by `User.email` (lowercased) - no client-
     side toggle or guessing needed. Verified live: a real login using
-    `255743956595` instead of the admin's email succeeded identically.
+    `<ADMIN_MSISDN>` instead of the admin's email succeeded identically.
 
 69. **Admin never sees a plaintext password - for account creation *or*
     admin-triggered resets.** Spec: "When user is created/Registered.
@@ -1161,7 +1161,7 @@ uneditable from the portal. Replaced with two tables, `campaign.roles`
 - Full login-without-2FA path exercised first (JWT decoded to confirm
   the new `sid` claim; a real `campaign.user_sessions` row was created
   with the caller's real IP and parsed browser name).
-- Real phone (`255743956595`, operator-confirmed test MSISDN) set on
+- Real phone (`<ADMIN_MSISDN>`, operator-confirmed test MSISDN) set on
   the admin account via `PUT /auth/me`, 2FA enabled via
   `PUT /auth/me/2fa` - both genuine configuration this project now
   runs with, not test debris left behind.
@@ -1207,7 +1207,7 @@ uneditable from the portal. Replaced with two tables, `campaign.roles`
     `/roles`, which shows the unrelated role × permission matrix.
   - `/profile`, reached by clicking the sidebar's user-identity row,
     showed the 2FA toggle already ON with "Codes are sent to
-    255743956595", and a working change-password section.
+    <ADMIN_MSISDN>", and a working change-password section.
   - `/forgot-password` reached its code-entry step from a real submitted
     email, and (going beyond the minimum check) a full reset ran
     end-to-end through the UI's own OTP boxes and password fields, with
@@ -1223,14 +1223,14 @@ uneditable from the portal. Replaced with two tables, `campaign.roles`
 ## Post-Phase-7 addendum #3 — seeded admin phone, enforced-unique phone numbers
 
 73. **Two follow-ups from a user request after addendum #2 shipped:**
-    "seed phone 255743956595 for admin user" and "prevent duplicate
+    "seed phone <ADMIN_MSISDN> for admin user" and "prevent duplicate
     users' phone number."
 
     The admin's phone/2FA had only ever been set *live*, directly
     against this session's running database, during addendum #2's
     verification - genuine configuration, but not reproducible from a
     fresh deploy. `app/scripts/seed.py` now sets `phone=ADMIN_PHONE`
-    (default `255743956595`, `SEED_ADMIN_PHONE`-overridable) and
+    (default `<ADMIN_MSISDN>`, `SEED_ADMIN_PHONE`-overridable) and
     `two_factor_enabled=True` when creating the seed admin, and
     backfills both onto an *existing* admin row that has no phone yet
     (never overwrites one that's already set) - so a fresh environment
@@ -1616,7 +1616,8 @@ uneditable from the portal. Replaced with two tables, `campaign.roles`
 
 - `campaign_app` role + `campaign` schema created via
   `deploy/scripts/bootstrap_db.sh` against the real production Postgres
-  (`192.168.1.11`, PostgreSQL 12.22) — additive, reversible, least-privilege.
+  (`192.168.1.11`; recorded at the time as PostgreSQL 12.22 — the server is
+  PostgreSQL 18.6 as of 2026-12-14, see the revival Phase 1 section) — additive, reversible, least-privilege.
 - Migration `0001` applied cleanly: 24 logical tables, 192 total relations
   (partitions included), e.g. `messages` confirmed with exactly 32 hash
   partitions.
@@ -1639,3 +1640,43 @@ uneditable from the portal. Replaced with two tables, `campaign.roles`
 - Full `docker compose` stack build/up — see the session record for final
   verification of `/health`, `/ready` through nginx, OpenAPI docs, TLS via
   the real cert, and Kafka topic bootstrap.
+
+## Revival Phase 1 — infrastructure restoration & staging (2026-12-14)
+
+Decisions taken (evidence and rollback: `reports/campaign-engine/PHASE_1_*.md`):
+
+- **`campaign_app` stays SUPERUSER in production** — the DB owner accepted it
+  on 2026-12-14; grants were not modified again. This is a recorded exception:
+  it gives the engine write access to every schema. Staging deliberately keeps
+  the least-privilege model so hidden privilege dependencies surface there.
+- **Active subscription = row presence.** `subscription.subscribers` has no
+  status column; unsubscribing deletes the `(customer_msisdn, plan_code)` row
+  (0 of the 500 latest `unsubscription_logs` still had their row). The sync
+  therefore keeps treating "any row" as subscribed. Open for Phase 2: whether
+  exclusion should be per plan (P01 IVR / P02 SMS Tips / P03 Doctor) rather
+  than per product.
+- **TLS:** renewed wildcard served as leaf + intermediate full chain from a
+  new file; old files kept for rollback. Napa's separate copy of the old
+  certificate (expires 2026-12-24) is outside this project — flagged, not changed.
+- **`PORTAL_URL` now includes `:5674`.**
+- **Events partitions** extended with an automated, create-only maintainer
+  hosted in `worker-rotation` (see architecture.md). Chosen over a cron job
+  or `pg_partman` to stay inside the existing stack.
+- **Migration harness fix:** `migrations/env.py` committed the guard's
+  autobegun transaction, without which every *fresh* deploy silently rolled
+  back all migrations (found by the first staging deploy). Production was
+  unaffected (already at 0010) but disaster-recovery rebuilds were broken.
+- **Logging:** tracebacks rendered; credentials/MSISDNs redacted in logs and
+  in stored Kannel error bodies.
+- **Real customer/staff phone numbers removed from tracked files**
+  (`seed.py` default, parser docstring/test fixture, this file) and replaced
+  with synthetic values. Git history still contains them; history was **not**
+  rewritten (needs explicit approval).
+- **Staging** is a separate Compose project on the same host (no second VM
+  available), isolated by an `internal: true` network + host iptables rules
+  tagged `campaign-engine-staging-isolation`, synthetic data only, mock Kannel,
+  loopback-only portal (`127.0.0.1:5675`, SSH tunnel).
+- **Not changed (out of scope / needs approval):** TPS (200/140/40/20),
+  gateway configuration, legacy scripts, credential rotation, Next.js upgrade,
+  Git history.
+

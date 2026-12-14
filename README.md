@@ -10,7 +10,7 @@ still needing business sign-off.
 
 ## Stack
 
-PostgreSQL (existing host instance, `campaign` schema) · Kafka · Redis ·
+PostgreSQL 18 (existing host instance, `campaign` schema) · Kafka · Redis ·
 Python/FastAPI · Next.js/React/TypeScript · Docker · Nginx. Kannel (existing
 host gateway) is a downstream target, never containerized here.
 
@@ -46,6 +46,9 @@ host gateway) is a downstream target, never containerized here.
    - `https://simba.afyacall.co.tz:5674/api/v1/ready` — dependency status
    - `https://simba.afyacall.co.tz:5674/api/v1/docs` — OpenAPI docs
 
+   `PORTAL_URL` (used in welcome / password-reset SMS) must include the port:
+   `https://simba.afyacall.co.tz:5674`.
+
 ### New environments
 
 Always let `migrate` build the `campaign` schema from empty. **Never** clone
@@ -60,6 +63,34 @@ data together (including `campaign.alembic_version`).
 
 `app.scripts.seed` is dev/demo data only (default password, demo zones) and
 refuses to run when `ENVIRONMENT=production`.
+
+## Staging (isolated, synthetic data, mock gateway)
+
+Use **only** the wrapper — it pins the project name and env file and refuses
+to start if `.env.staging` points at anything production-like:
+
+```bash
+deploy/staging/stagingctl.sh init-env        # once: .env.staging with random staging-only secrets
+deploy/staging/stagingctl.sh build && deploy/staging/stagingctl.sh up
+deploy/staging/stagingctl.sh fixtures        # reproducible synthetic data + import files
+deploy/staging/stagingctl.sh isolation-test  # must print ISOLATION: PASS
+python3 deploy/staging/smoke_test.py         # end-to-end smoke tests against the mock
+deploy/staging/stagingctl.sh otp 255799999001  # read a test OTP from the mock
+deploy/staging/stagingctl.sh mock '{"mode":"http_503","count":5}'  # failure injection
+deploy/staging/stagingctl.sh reset --yes     # wipe staging data
+```
+
+Portal: `http://127.0.0.1:5675` on the host (loopback only) — from a
+workstation: `ssh -L 5675:127.0.0.1:5675 <user>@<host>`.
+Full guide: `../reports/campaign-engine/PHASE_1_STAGING_ENVIRONMENT.md`.
+
+## Operations
+
+- Partition maintenance runs automatically in `worker-rotation`; manual:
+  `docker compose exec worker-rotation python -m app.scripts.maintain_partitions [--dry-run|--check]`.
+- Campaign-schema backup: `deploy/scripts/backup_campaign_schema.sh` (read-only, 0600 output).
+- Secrets: `.env` / `.env.staging` must be mode `0600` and are never committed;
+  `backend/.env` holds local-dev placeholders only.
 
 ## Local backend development (without Docker)
 
@@ -82,5 +113,6 @@ backend/app/{core,models,schemas,api/routers,services,repositories,
 backend/migrations/      # Alembic — 0001 creates the full campaign schema
 frontend/src/{app,components,services,types}
 deploy/{nginx,docker,scripts}
+deploy/staging/            # isolated staging: mock Kannel, fixtures, stagingctl.sh
 docs/
 ```
