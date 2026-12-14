@@ -11,6 +11,10 @@ Failure injection (POST /admin/scenario, JSON):
     {"mode": "reject"}                    permanent reject (HTTP 400)
     {"mode": "auth_fail"}                 HTTP 403 Authorization failed
     {"mode": "http_503"}                  HTTP 503 (queue full / SMSC down)
+    {"mode": "http_500"}                  HTTP 500 (internal error, nothing queued)
+    {"mode": "queued"}                    "3: Queued for later delivery" (HTTP 202, accepted)
+    {"mode": "reset_no_accept"}           close socket w/o response, NOT accepted (client
+                                          cannot tell this apart from accept_then_drop)
     {"mode": "unexpected_body"}           HTTP 200 with a non-Kannel body
     {"mode": "delay", "delay_ms": 2000}   accept after a delay
     {"mode": "read_timeout"}              accept connection, never answer (holds 60 s)
@@ -21,6 +25,12 @@ Failure injection (POST /admin/scenario, JSON):
 Optional on any scenario: "match_to": "<msisdn or prefix>" (scope the rule to
 some recipients), "count": N (apply N times, then fall back to accept).
 Latency: POST /admin/latency {"base_ms": 30, "jitter_ms": 20} (default 30/20).
+
+Scale (Phase 2): only a bounded ring of recent records is kept in memory;
+duplicate detection is an O(1) (to, text) index; the full record stream
+(with millisecond timestamps, used for TPS measurement) is the JSONL file.
+Keep-alive is on unless MOCK_KEEPALIVE=0; idle connections close after
+MOCK_IDLE_TIMEOUT_S (default 30 s).
 
 Inspection (admin port, header X-Mock-Admin-Token required):
     GET  /admin/messages?to=&limit=   recorded submissions (newest first)
@@ -39,7 +49,7 @@ import re
 import socket
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -50,12 +60,42 @@ PASSWORD = os.environ.get("MOCK_KANNEL_PASSWORD", "mock")
 ADMIN_TOKEN = os.environ.get("MOCK_ADMIN_TOKEN", "")
 RECORD_PATH = os.environ.get("MOCK_RECORD_PATH", "/data/submissions.jsonl")
 
+KEEPALIVE = os.environ.get("MOCK_KEEPALIVE", "1") != "0"
+IDLE_TIMEOUT_S = float(os.environ.get("MOCK_IDLE_TIMEOUT_S", "30"))
+_CODE_RE = re.compile(r"code(?: is)?[:\s]+([A-Za-z0-9]{4,8})\b")
+
 _lock = threading.Lock()
-_records: list[dict] = []
+_records: deque = deque(maxlen=20000)  # recent records only (admin/messages)
+_accepted_index: dict[int, int] = {}  # hash((to, text)) -> first accepted record id
+_code_msgs: dict[str, dict] = {}  # to -> latest accepted code-bearing record (OTP lookup)
+_stats = {"total": 0, "accepted": 0, "duplicates": 0}
+_by_mode: Counter = Counter()
+_record_fh = None
 _seq = 0
 _state = {"mode": "accept", "match_to": None, "count": None, "delay_ms": 0}
 _latency = {"base_ms": 30, "jitter_ms": 20}
 _sms_servers: dict[int, object] = {}
+
+
+def _index(entry: dict) -> None:
+    """Updates counters/indexes for one record (caller holds _lock)."""
+    _stats["total"] += 1
+    _by_mode[entry.get("mode")] += 1
+    if entry.get("accepted"):
+        _stats["accepted"] += 1
+        k = hash((entry["to"], entry["text"]))
+        first = _accepted_index.get(k)
+        if first is not None:
+            entry["duplicate_of"] = first
+            _stats["duplicates"] += 1
+        else:
+            entry.setdefault("duplicate_of", None)
+            _accepted_index[k] = entry["id"]
+        if _CODE_RE.search(entry["text"] or ""):
+            _code_msgs[entry["to"]] = entry
+    else:
+        entry.setdefault("duplicate_of", None)
+    _records.append(entry)
 
 
 def _load_records() -> None:
@@ -65,26 +105,26 @@ def _load_records() -> None:
     with open(RECORD_PATH) as f:
         for line in f:
             try:
-                _records.append(json.loads(line))
+                e = json.loads(line)
             except ValueError:
                 continue
-    _seq = max((r["id"] for r in _records), default=0)
+            e.pop("duplicate_of", None)
+            _index(e)
+            _seq = max(_seq, e["id"])
 
 
 def _record(entry: dict) -> dict:
-    global _seq
+    global _seq, _record_fh
     with _lock:
         _seq += 1
+        now = time.time()
         entry["id"] = _seq
-        entry["ts"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        entry["duplicate_of"] = next(
-            (r["id"] for r in reversed(_records) if r["to"] == entry["to"] and r["text"] == entry["text"]
-             and r["accepted"]),
-            None,
-        )
-        _records.append(entry)
-        with open(RECORD_PATH, "a") as f:
-            f.write(json.dumps(entry) + "\n")
+        entry["ts"] = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now))
+        entry["ts_ms"] = round(now * 1000, 3)
+        _index(entry)
+        if _record_fh is None:
+            _record_fh = open(RECORD_PATH, "a", buffering=1)
+        _record_fh.write(json.dumps(entry) + "\n")
     return entry
 
 
@@ -103,6 +143,7 @@ def _rule_for(to: str) -> str:
 
 class SendSmsHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = IDLE_TIMEOUT_S  # idle keep-alive connections are closed by the server
 
     def log_message(self, *_args):  # quiet: records are the log
         pass
@@ -112,7 +153,9 @@ class SendSmsHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "text/plain")
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Connection", "close")
+        if not KEEPALIVE:
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.end_headers()
         self.wfile.write(data)
 
@@ -141,6 +184,20 @@ class SendSmsHandler(BaseHTTPRequestHandler):
         if mode == "auth_fail":
             _record({**base, "http_status": 403, "accepted": False})
             return self._reply(403, "Authorization failed for sendsms")
+        if mode == "http_500":
+            _record({**base, "http_status": 500, "accepted": False})
+            return self._reply(500, "Internal error")
+        if mode == "queued":
+            _record({**base, "http_status": 202, "accepted": True})
+            return self._reply(202, "3: Queued for later delivery")
+        if mode == "reset_no_accept":
+            _record({**base, "http_status": None, "accepted": False})
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.close_connection = True
+            return None
         if mode == "http_503":
             _record({**base, "http_status": 503, "accepted": False})
             return self._reply(503, "4: Queue full, try later")
@@ -248,26 +305,21 @@ class AdminHandler(BaseHTTPRequestHandler):
             return None
         if path == "/admin/messages":
             to, limit = q.get("to"), int(q.get("limit", 50))
-            rows = [r for r in reversed(_records) if not to or r["to"] == to][:limit]
+            with _lock:
+                rows = [r for r in reversed(_records) if not to or r["to"] == to][:limit]
             return self._json(200, rows)
         if path == "/admin/otp":
             to = q.get("to", "")
-            for r in reversed(_records):
-                if r["to"] == to and r["accepted"]:
-                    # The engine's OTPs are short alphanumeric codes ("... code is 1T30.");
-                    # fall back to a bare 4-8 digit number for other templates.
-                    m = re.search(r"code(?: is)?[:\s]+([A-Za-z0-9]{4,8})\b", r["text"]) or re.search(
-                        r"(?<!\d)(\d{4,8})(?!\d)", r["text"])
-                    if m:
-                        return self._json(200, {"to": to, "code": m.group(1), "message_id": r["id"], "ts": r["ts"]})
+            r = _code_msgs.get(to)
+            if r is not None:
+                # The engine's OTPs are short alphanumeric codes ("... code is 1T30.").
+                m = _CODE_RE.search(r["text"])
+                return self._json(200, {"to": to, "code": m.group(1), "message_id": r["id"], "ts": r["ts"]})
             return self._json(404, {"error": "no code-bearing message for that recipient"})
         if path == "/admin/stats":
             with _lock:
-                by_mode = Counter(r["mode"] for r in _records)
-                accepted = sum(1 for r in _records if r["accepted"])
-                dups = sum(1 for r in _records if r["duplicate_of"])
-            return self._json(200, {"total": len(_records), "accepted": accepted, "duplicates": dups,
-                                    "by_mode": by_mode, "scenario": _state, "latency": _latency})
+                out = {**_stats, "by_mode": dict(_by_mode), "last_id": _seq}
+            return self._json(200, {**out, "scenario": _state, "latency": _latency, "keepalive": KEEPALIVE})
         if path == "/admin/scenario":
             return self._json(200, _state)
         return self._json(404, {"error": "unknown"})
@@ -290,10 +342,17 @@ class AdminHandler(BaseHTTPRequestHandler):
             _latency.update(base_ms=float(body.get("base_ms", 30)), jitter_ms=float(body.get("jitter_ms", 20)))
             return self._json(200, _latency)
         if path == "/admin/reset":
-            global _seq
+            global _seq, _record_fh
             with _lock:
                 _records.clear()
+                _accepted_index.clear()
+                _code_msgs.clear()
+                _by_mode.clear()
+                _stats.update(total=0, accepted=0, duplicates=0)
                 _seq = 0
+                if _record_fh is not None:
+                    _record_fh.close()
+                    _record_fh = None
                 open(RECORD_PATH, "w").close()
                 _state.update(mode="accept", match_to=None, count=None, delay_ms=0)
             _apply_listener_mode("accept")
