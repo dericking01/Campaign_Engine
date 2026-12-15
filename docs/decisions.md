@@ -1702,6 +1702,10 @@ implemented as defaults that the business must confirm before production.
   to 146 against the 140 cap under host load. Costs ~1.6 % throughput
   (137.3 TPS at 100k); a further 1-2 % margin under the cap to remove the
   last 141-142 seconds is a TPS-policy decision *(approval)*.
+- **Recovery watermark survives broker loss** (per-channel client
+  recreation, snapshot reset when offsets regress). Consumer workers still
+  need a restart after Kafka data loss (runbook in README); an automatic
+  stall watchdog is a follow-up.
 - **Limiter recovers from a Redis restart** by reloading its script on
   `NoScriptError` (previously stuck fail-closed until worker restart; found
   by fault injection).

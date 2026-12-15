@@ -107,6 +107,11 @@ guard. Results: `../reports/campaign-engine/PHASE_2_PERFORMANCE_BENCHMARK.md`.
   needs 3 `worker-dispatch-sms` replicas (staging uses `scale: 3`).
 - `FAILED_UNCONFIRMED` messages are never retried automatically — the gateway
   may have accepted them.
+- After any **Kafka data loss** (volume deleted/rebuilt): once `kafka-init`
+  has recreated the topics, restart every consumer worker (dispatch-*,
+  message-events, analytics, audience). The retry scheduler republishes
+  commands that were lost; existing consumers can keep fetch state from the
+  destroyed cluster and stall on some partitions until restarted.
 
 - Partition maintenance runs automatically in `worker-rotation`; manual:
   `docker compose exec worker-rotation python -m app.scripts.maintain_partitions [--dry-run|--check]`.
