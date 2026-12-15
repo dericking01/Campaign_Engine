@@ -38,47 +38,87 @@ CHANNELS = ("SMS", "IVR", "DOCTOR")
 
 
 class DispatchWatermark:
+    """Per channel: periodic snapshots of the dispatch topic's high offsets,
+    and the latest snapshot time whose offsets the dispatch group has
+    committed past ("every command published before t was consumed").
+
+    Survives broker loss: a channel whose metadata/offset calls fail gets a
+    fresh client on the next tick, and snapshots are dropped when the topic
+    was evidently recreated (offsets went backwards or partitions changed) -
+    otherwise old high offsets would never be reached again and stranded
+    commands would never be republished (found by the staging Kafka
+    volume-loss fault test)."""
+
     def __init__(self):
         self.snapshots: dict[str, list[tuple[datetime, dict[int, int]]]] = {c: [] for c in CHANNELS}
-        self.admin = {
-            c: Consumer({
-                "bootstrap.servers": settings.kafka_bootstrap_servers,
-                "group.id": f"dispatch-{c.lower()}-workers",  # read-only: never subscribes or commits
-                "enable.auto.commit": False,
-            })
-            for c in CHANNELS
-        }
+        self.admin: dict[str, Consumer | None] = {c: None for c in CHANNELS}
+
+    @staticmethod
+    def _client(c: str) -> Consumer:
+        return Consumer({
+            "bootstrap.servers": settings.kafka_bootstrap_servers,
+            "group.id": f"dispatch-{c.lower()}-workers",  # read-only: never subscribes or commits
+            "enable.auto.commit": False,
+        })
+
+    def _reset(self, c: str) -> None:
+        old, self.admin[c] = self.admin[c], None
+        self.snapshots[c] = []
+        if old is not None:
+            try:
+                old.close()
+            except Exception:  # noqa: BLE001 - client already broken
+                pass
 
     def _partitions(self, consumer, topic) -> list[int]:
         md = consumer.list_topics(topic, timeout=10)
         return sorted(md.topics[topic].partitions) if topic in md.topics else []
 
+    def _tick_channel(self, c: str, now: datetime) -> datetime | None:
+        if self.admin[c] is None:
+            self.admin[c] = self._client(c)
+        consumer = self.admin[c]
+        topic = f"campaign.dispatch.{c.lower()}"
+        parts = self._partitions(consumer, topic)
+        if not parts:
+            return None
+        highs = {p: consumer.get_watermark_offsets(TopicPartition(topic, p), timeout=10)[1] for p in parts}
+        committed = {tp.partition: tp.offset for tp in consumer.committed(
+            [TopicPartition(topic, p) for p in parts], timeout=10)}
+        lag = sum(max(0, highs[p] - max(committed.get(p, 0), 0)) for p in parts)
+        metrics.gauge(f"kafka:lag:dispatch-{c.lower()}", lag)
+        snaps = self.snapshots[c]
+        if snaps and (set(snaps[-1][1]) != set(highs)
+                      or any(highs[p] < off for p, off in snaps[-1][1].items() if p in highs)):
+            logger.warning("watermark.topic_reset_detected", channel=c)
+            metrics.incr("recovery:watermark_resets")
+            snaps = []
+        snaps.append((now, highs))
+        consumed_through = None
+        keep_from = 0
+        for i, (t, h) in enumerate(snaps):
+            if all(committed.get(p, -1) >= off or off == 0 for p, off in h.items()):
+                consumed_through = t
+                keep_from = i
+        self.snapshots[c] = snaps[keep_from:][-500:]
+        return consumed_through
+
     def tick(self) -> dict[str, datetime]:
         """Takes a snapshot per channel; returns {channel: t} for channels
-        where a consumed-through time is known."""
+        where a consumed-through time is known. A failing channel is skipped
+        (no stranded republish for it this pass) and reconnected next tick."""
         out: dict[str, datetime] = {}
         now = datetime.now(timezone.utc)
-        for c, consumer in self.admin.items():
-            topic = f"campaign.dispatch.{c.lower()}"
-            parts = self._partitions(consumer, topic)
-            if not parts:
+        for c in CHANNELS:
+            try:
+                t = self._tick_channel(c, now)
+            except Exception as exc:  # noqa: BLE001 - broker trouble must not stop recovery
+                logger.warning("watermark.channel_failed", channel=c, error_type=type(exc).__name__)
+                metrics.incr("recovery:watermark_failures")
+                self._reset(c)
                 continue
-            highs = {p: consumer.get_watermark_offsets(TopicPartition(topic, p), timeout=10)[1] for p in parts}
-            committed = {tp.partition: tp.offset for tp in consumer.committed(
-                [TopicPartition(topic, p) for p in parts], timeout=10)}
-            lag = sum(max(0, highs[p] - max(committed.get(p, 0), 0)) for p in parts)
-            metrics.gauge(f"kafka:lag:dispatch-{c.lower()}", lag)
-            snaps = self.snapshots[c]
-            snaps.append((now, highs))
-            consumed_through = None
-            keep_from = 0
-            for i, (t, h) in enumerate(snaps):
-                if all(committed.get(p, -1) >= off or off == 0 for p, off in h.items()):
-                    consumed_through = t
-                    keep_from = i
-            self.snapshots[c] = snaps[keep_from:][-500:]
-            if consumed_through is not None:
-                out[c] = consumed_through
+            if t is not None:
+                out[c] = t
         return out
 
 
