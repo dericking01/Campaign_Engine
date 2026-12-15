@@ -40,6 +40,7 @@ import threading
 import time
 from dataclasses import dataclass
 
+from redis.exceptions import NoScriptError
 from sqlalchemy import text
 
 from app.core.config import get_settings
@@ -160,9 +161,10 @@ def reserve(channel: str) -> tuple[bool, float]:
             _script_sha = r.script_load(_RESERVE_SCRIPT)
         try:
             ok, secs = r.evalsha(_script_sha, 3, *_keys(channel), *args)
-        except Exception as exc:  # NOSCRIPT after a Redis restart
-            if "NOSCRIPT" not in str(exc):
-                raise
+        except NoScriptError:
+            # Redis restarted (or SCRIPT FLUSH): its script cache is empty.
+            # redis-py raises NoScriptError("No matching script...") - the
+            # message does not contain "NOSCRIPT", so match the type.
             _script_sha = r.script_load(_RESERVE_SCRIPT)
             ok, secs = r.evalsha(_script_sha, 3, *_keys(channel), *args)
     except RateLimiterUnavailable:

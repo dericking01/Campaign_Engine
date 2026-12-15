@@ -54,3 +54,32 @@ def test_gives_up_at_deadline_when_always_late(monkeypatch):
     _patch(monkeypatch, clock, [(True, 0.5)] * 10)
     assert ratelimit.acquire_blocking("SMS", 2.0, max_lateness_seconds=0.010) is False
     assert ratelimit.stale_slots_taken() >= 1
+
+
+def test_script_reloaded_after_redis_restart(monkeypatch):
+    """A restarted Redis has no cached script: reserve() reloads it instead of
+    failing closed forever (found by the staging redis_outage fault test)."""
+    from redis.exceptions import NoScriptError
+
+    class FakeRedis:
+        def __init__(self):
+            self.loaded = 0
+            self.calls = 0
+
+        def script_load(self, _):
+            self.loaded += 1
+            return f"sha{self.loaded}"
+
+        def evalsha(self, sha, *a):
+            self.calls += 1
+            if sha == "sha1":
+                raise NoScriptError("No matching script. Please use EVAL.")
+            return [1, "0.0"]
+
+    fake = FakeRedis()
+    monkeypatch.setattr(ratelimit, "get_redis", lambda: fake)
+    monkeypatch.setattr(ratelimit, "_script_sha", None)
+    monkeypatch.setattr(ratelimit, "_limits", None)
+    ratelimit.set_limits_for_tests({"SMS": 140.0}, 200.0)
+    assert ratelimit.reserve("SMS") == (True, 0.0)
+    assert fake.loaded == 2 and fake.calls == 2
