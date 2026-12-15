@@ -108,10 +108,11 @@ guard. Results: `../reports/campaign-engine/PHASE_2_PERFORMANCE_BENCHMARK.md`.
 - `FAILED_UNCONFIRMED` messages are never retried automatically — the gateway
   may have accepted them.
 - After any **Kafka data loss** (volume deleted/rebuilt): once `kafka-init`
-  has recreated the topics, restart every consumer worker (dispatch-*,
-  message-events, analytics, audience). The retry scheduler republishes
-  commands that were lost; existing consumers can keep fetch state from the
-  destroyed cluster and stall on some partitions until restarted.
+  has recreated the topics, restart **every Kafka client**: `backend-api`
+  and all `worker-*` containers. Clients keep state from the destroyed
+  cluster: consumers stall on some partitions and the API's producer hangs
+  (run start never returns) until restarted. The retry scheduler then
+  republishes commands that were lost.
 
 - Partition maintenance runs automatically in `worker-rotation`; manual:
   `docker compose exec worker-rotation python -m app.scripts.maintain_partitions [--dry-run|--check]`.
