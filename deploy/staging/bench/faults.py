@@ -210,10 +210,11 @@ def sc_subscription_stale():
         stg.psql("update campaign.subscription_sync_status set last_success_at = now() - interval '49 hours'")
 
     def restore(rid):
+        # the engine must have paused the run by itself before we heal it
+        stg.wait_for(lambda: (run_status(rid) == "PAUSED", run_status(rid)), "auto-pause", timeout=300, every=2)
         stg.psql(f"update campaign.subscription_sync_status set last_success_at = '{_SAVED['ts']}'::timestamptz")
-        if run_status(rid) == "PAUSED":
-            s, _ = stg.api("POST", f"/api/v1/campaign-runs/{rid}/resume")
-            assert s == 200, s
+        s, _ = stg.api("POST", f"/api/v1/campaign-runs/{rid}/resume")
+        assert s == 200, s
     return (inject, restore, 30, "run auto-pauses, resumes after the projection is fresh again")
 
 
