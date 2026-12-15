@@ -226,7 +226,9 @@ def run_one(name: str) -> dict:
     inject, restore, hold, notes = SCENARIOS[name]()
     mock_before = mock_total()
     rid = create_run(name)
-    total = int(stg.scalar(f"select count(*) from campaign.messages where campaign_run_id={rid}"))
+    # messages are created when the run starts; size the warm-up from the audience
+    total = int(stg.scalar(f"select count(*) from campaign.audience_members where campaign_run_id={rid}"))
+    assert total > 0, f"run {rid}: empty audience"
     stg.wait_for(lambda: (counts(rid).get("SENT", 0) >= FRACTION * total, None), "warm-up", timeout=1800)
 
     t_inject = time.time()
