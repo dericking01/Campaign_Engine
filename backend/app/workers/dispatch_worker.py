@@ -43,7 +43,7 @@ from app.core.logging import configure_logging, get_logger
 from app.gateways import kannel
 from app.kafka.producer import close_producer
 from app.observability import metrics
-from app.redis.ratelimit import RateLimiterUnavailable, acquire_blocking
+from app.redis.ratelimit import RateLimiterUnavailable, acquire_blocking, stale_slots_taken
 from app.services import dispatch_service as ds
 from app.services import eligibility_service as elig
 from app.workers.runtime import (
@@ -146,10 +146,13 @@ def submit_one(rec: Record, cand: elig.DispatchCandidate) -> None:
     # before the request, so the gateway sees the limiter's spacing (the
     # claim commit's variable latency no longer sits between slot and send).
     try:
-        slot = acquire_blocking(CHANNEL, max_wait_seconds=settings.dispatch_ratelimit_max_wait_seconds)
+        slot = acquire_blocking(CHANNEL, max_wait_seconds=settings.dispatch_ratelimit_max_wait_seconds,
+                                max_lateness_seconds=(settings.dispatch_slot_max_lateness_ms / 1000.0)
+                                if settings.dispatch_slot_max_lateness_ms > 0 else None)
     except RateLimiterUnavailable:
         _release(claim)
         raise  # fail closed: unresolved, retried once Redis is back
+    metrics.incr(f"dispatch:{CHANNEL}:stale_slots_discarded", stale_slots_taken())
     if not slot:
         metrics.incr(f"dispatch:{CHANNEL}:ratelimit_timeouts")
         if not _release(claim):

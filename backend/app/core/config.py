@@ -69,6 +69,10 @@ class Settings(BaseSettings):
     dispatch_concurrency: int = 8  # in-flight gateway requests per dispatch worker process
     dispatch_batch_size: int = 200  # Kafka records fetched per batch
     dispatch_ratelimit_max_wait_seconds: float = 5.0
+    # A rate-limit slot is discarded (and a new one reserved) when the worker
+    # wakes more than this after it - keeps every 1-second window at the
+    # gateway within the TPS cap despite scheduling jitter. 0 disables.
+    dispatch_slot_max_lateness_ms: float = 10.0
     # A SUBMITTING claim older than this is presumed abandoned (worker crash) and
     # resolved to FAILED_UNCONFIRMED - must exceed the worst-case
     # rate-limit wait + connect + read timeout of one attempt by a wide margin.

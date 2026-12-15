@@ -172,18 +172,46 @@ def reserve(channel: str) -> tuple[bool, float]:
     return bool(int(ok)), float(secs)
 
 
-def acquire_blocking(channel: str, max_wait_seconds: float = 5.0) -> bool:
+_stale_slots = 0  # slots given up because the caller woke too late (see acquire_blocking)
+_stale_lock = threading.Lock()
+
+
+def stale_slots_taken() -> int:
+    """Returns and resets the number of stale slots discarded since the last call."""
+    global _stale_slots
+    with _stale_lock:
+        n, _stale_slots = _stale_slots, 0
+    return n
+
+
+def acquire_blocking(channel: str, max_wait_seconds: float = 5.0, max_lateness_seconds: float | None = None) -> bool:
     """Reserves a slot and sleeps until it. Returns False if no slot could
     be reserved within max_wait_seconds (caller leaves the message
     unclaimed and retries). Raises RateLimiterUnavailable when Redis is
-    down - the caller must fail closed."""
+    down - the caller must fail closed.
+
+    max_lateness_seconds: if the caller wakes later than this after its
+    slot (CPU/GIL contention), the slot is discarded and a new one
+    reserved. Sending on a stale slot would put it next to the following
+    slots and push a 1-second window at the gateway above the cap (measured
+    on staging: up to 146 against 140 under daytime host load). With a
+    bound L, any 1-second window holds at most rate x (1 + L) + 1 sends.
+    A discarded slot is lost capacity, never extra capacity."""
+    global _stale_slots
     deadline = time.monotonic() + max_wait_seconds
     while True:
         reserved, secs = reserve(channel)
         if reserved:
+            target = time.monotonic() + max(secs, 0.0)
             if secs > 0:
                 time.sleep(secs)
-            return True
+            if max_lateness_seconds is None or time.monotonic() - target <= max_lateness_seconds:
+                return True
+            with _stale_lock:
+                _stale_slots += 1
+            if time.monotonic() >= deadline:
+                return False
+            continue
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
