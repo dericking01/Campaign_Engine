@@ -652,7 +652,9 @@ Staging-verified; not deployed to production. Evidence and numbers:
    caps per channel (`channel_configs.tps_allocation`, the single source of
    truth) and globally (`GLOBAL_TPS_LIMIT`), Redis server time, no burst. If
    no slot comes within `DISPATCH_RATELIMIT_MAX_WAIT_SECONDS` or Redis is
-   unavailable (**fail closed**), the claim is released back to `QUEUED`.
+   unavailable (**fail closed**), the claim is released back to `QUEUED`. A slot the worker wakes for more than
+   `DISPATCH_SLOT_MAX_LATENESS_MS` late is discarded and a new one reserved,
+   so scheduling jitter cannot push a gateway second over the cap.
 4. **Send** through a pooled keep-alive httpx client
    (`app.gateways.kannel`), classified as:
    accepted / accepted-queued → `SENT`; 400/401/403/404 → `DEAD`;

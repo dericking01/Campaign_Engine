@@ -1696,6 +1696,15 @@ implemented as defaults that the business must confirm before production.
   slot first wasted capacity whenever the claim lost a race; the claim is now
   taken first and handed back to `QUEUED` (attempt not counted) when no slot is
   granted in time. Redis down → fail closed, never send without a slot.
+- **Stale rate-limit slots are discarded.** A worker that wakes more than
+  `DISPATCH_SLOT_MAX_LATENESS_MS` (10) after its reserved slot reserves a new
+  one instead of sending: late sends otherwise pushed single gateway seconds
+  to 146 against the 140 cap under host load. Costs ~1.6 % throughput
+  (137.3 TPS at 100k); a further 1-2 % margin under the cap to remove the
+  last 141-142 seconds is a TPS-policy decision *(approval)*.
+- **Limiter recovers from a Redis restart** by reloading its script on
+  `NoScriptError` (previously stuck fail-closed until worker restart; found
+  by fault injection).
 - **Ambiguity is terminal.** Read timeouts, resets after the request was
   written, unexpected responses and expired claims become
   `FAILED_UNCONFIRMED` with conservative cooldown; never retried
