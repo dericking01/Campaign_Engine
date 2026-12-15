@@ -25,6 +25,18 @@ ZONES = ["CENTRAL", "LAKE", "NORTHERN", "SOUTH"]
 OUT = stg.ROOT / "deploy/staging/fixtures/out/bench"
 
 
+def max_sliding(ts_list: list[float], window: float = 1.0) -> int:
+    """Most arrivals inside any `window`-second interval (stricter than
+    calendar-second buckets, which can split a burst in two)."""
+    ts = sorted(ts_list)
+    best = j = 0
+    for i, t in enumerate(ts):
+        while ts[j] <= t - window:
+            j += 1
+        best = max(best, i - j + 1)
+    return best
+
+
 def per_second(ts_list: list[float]) -> dict:
     if not ts_list:
         return {}
@@ -38,6 +50,7 @@ def per_second(ts_list: list[float]) -> dict:
         "avg_tps": round(len(ts_list) / max(1, len(series)), 2),
         "steady_avg_tps": round(sum(steady) / max(1, len(steady)), 2),
         "max_1s": max(series),
+        "max_sliding_1s": max_sliding(ts_list),
         "min_1s_steady": min(steady) if steady else 0,
     }
 
