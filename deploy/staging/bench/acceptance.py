@@ -210,9 +210,9 @@ def main() -> int:
     # eligibility change between projection refreshes: one audience member subscribes now
     victim = stg.scalar(f"select customer_msisdn from campaign.audience_members where campaign_run_id={rA['id']} "
                         "and eligible order by customer_msisdn limit 1")
-    stg.psql(f"""insert into subscription.subscribers (customer_msisdn, plan_code, created_at, updated_at, retry_count,
-                 total_charge_attempts, successful_charge_count, billing_priority)
-                 values ('{victim}', '921465_P02', now(), now(), 0, 0, 0, 0)""")
+    stg.psql(f"""insert into subscription.subscribers (id, customer_msisdn, plan_code, created_at, updated_at,
+                 retry_count, total_charge_attempts, successful_charge_count, billing_priority)
+                 select max(id) + 1, '{victim}', '921465_P02', now(), now(), 0, 0, 0, 0 from subscription.subscribers""")
 
     set_clock(0, 8, 5)
     ok = tick_until(A, 0, "STARTED") and tick_until(B, 0, "STARTED")
