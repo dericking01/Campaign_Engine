@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.ingestion.parsers import ParsedRow
 
 
 @dataclass(frozen=True, slots=True)
