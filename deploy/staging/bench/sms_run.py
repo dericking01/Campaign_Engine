@@ -109,6 +109,7 @@ def main() -> None:
             "message_template": "STAGING bench message - synthetic", "cooldown_days": 7}
     s, c = stg.api("POST", "/api/v1/campaigns", body)
     assert s in (200, 201), (s, c)
+    stg.approve(c["id"])  # Phase 3: every run start needs an approved campaign
     t0 = time.time()
     s, run = stg.api("POST", "/api/v1/campaign-runs", {"campaign_id": c["id"], "run_date": date.today().isoformat()})
     assert s in (200, 201), (s, run)

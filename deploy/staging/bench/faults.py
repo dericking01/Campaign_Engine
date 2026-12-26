@@ -82,6 +82,7 @@ def create_run(name: str) -> int:
             "message_template": f"STAGING fault {name} - synthetic", "cooldown_days": 7}
     s, c = stg.api("POST", "/api/v1/campaigns", body)
     assert s in (200, 201), (s, c)
+    stg.approve(c["id"])  # Phase 3: every run start needs an approved campaign
     s, run = stg.api("POST", "/api/v1/campaign-runs", {"campaign_id": c["id"], "run_date": date.today().isoformat()})
     assert s in (200, 201), (s, run)
     rid = run["id"]

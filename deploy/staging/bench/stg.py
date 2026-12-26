@@ -122,3 +122,15 @@ def import_from_drop(filename: str, kind: str, approve_body: dict, timeout: floa
 
         it = wait_for(ready, f"import {iid} READY", timeout=timeout, every=5)
     return it
+
+
+def approve(campaign_id: int, automation: bool = False) -> None:
+    """Approves a campaign's current configuration (staging admin)."""
+    s, r = api("POST", f"/api/v1/campaigns/{campaign_id}/approve",
+               {"note": "staging bench approval", "automation_enabled": automation})
+    assert s == 200, f"approve HTTP {s}: {r}"
+
+
+def set_switch(key: str, enabled: bool) -> None:
+    s, r = api("PUT", f"/api/v1/system/settings/{key}", {"enabled": enabled, "reason": "staging test harness"})
+    assert s == 200, f"switch HTTP {s}: {r}"

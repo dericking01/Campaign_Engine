@@ -301,6 +301,9 @@ def t_campaign():
     st, c = http("POST", "/api/v1/campaigns", body, token=CTX["admin_token"])
     assert st in (200, 201), f"HTTP {st}: {c}"
     CTX["campaign_id"] = c["id"]
+    st, ap = http("POST", f"/api/v1/campaigns/{c['id']}/approve", {"note": "smoke test", "automation_enabled": False},
+                  token=CTX["admin_token"])
+    assert st == 200, f"approve HTTP {st}: {ap}"
     return f"campaign_id={c['id']} status={c.get('status')} zones={codes}"
 
 
