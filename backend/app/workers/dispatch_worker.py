@@ -43,6 +43,7 @@ from app.core.logging import configure_logging, get_logger
 from app.gateways import kannel
 from app.kafka.producer import close_producer
 from app.observability import metrics
+from app.services.settings_service import cached_flag
 from app.redis.ratelimit import RateLimiterUnavailable, acquire_blocking, stale_slots_taken
 from app.services import dispatch_service as ds
 from app.services import eligibility_service as elig
@@ -185,6 +186,7 @@ class DispatchWorker:
         from app.kafka.watchdog import ConsumerWatchdog
         self.watchdog = ConsumerWatchdog(self.consumer, WORKER_TYPE)
         self.exit_code = 0
+        self.kill_paused = False
 
     # -- batch processing --------------------------------------------------
     def _handle_run(self, run_id: int, recs: list[Record]) -> list:
@@ -288,6 +290,28 @@ class DispatchWorker:
         try:
             while not shutdown_requested():
                 self.hb.beat()
+                enabled = cached_flag(SessionLocal, "dispatch_enabled")
+                if not enabled:
+                    # Master dispatch kill switch: consume nothing, send nothing.
+                    # Commands stay in Kafka; nothing is skipped.
+                    if not self.kill_paused:
+                        self.consumer.pause(self.consumer.assignment())
+                        self.kill_paused = True
+                        logger.warning("dispatch.kill_switch_off_paused")
+                    stray = self.consumer.poll(0.5)  # stays in the group
+                    if stray is not None and not stray.error():
+                        # A partition assigned after the pause (rebalance) delivered a
+                        # record: rewind it and pause everything again - never skip.
+                        self.consumer.seek(TopicPartition(stray.topic(), stray.partition(), stray.offset()))
+                        self.consumer.pause(self.consumer.assignment())
+                    self.watchdog.check(paused=True)
+                    self.hb.beat(dispatch_enabled=False)
+                    continue
+                if self.kill_paused:
+                    self.consumer.resume(self.consumer.assignment())
+                    self.kill_paused = False
+                    self.hb.beat(force=True, dispatch_enabled=True)
+                    logger.info("dispatch.kill_switch_on_resumed")
                 reason = self.watchdog.check()
                 if reason:
                     self.exit_code = WATCHDOG_EXIT_CODE  # restart with a fresh Kafka client
