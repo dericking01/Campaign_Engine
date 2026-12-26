@@ -53,7 +53,7 @@ def main() -> int:
             before = st.last_mock_id()
             page.goto(f"{st.BASE}/login")
             page.get_by_label("Email or phone number").fill(st.ENV["SUPER_EMAIL"])
-            page.get_by_label("Password").fill(st.ENV["SUPER_PASSWORD"])
+            page.locator("input[autocomplete=current-password]").fill(st.ENV["SUPER_PASSWORD"])
             page.locator("button[type=submit]").click()
             code, _ = st.otp_for(st.ENV["SUPER_PHONE"], before)
             boxes = page.locator("input[maxlength='1']")
