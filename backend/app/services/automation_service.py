@@ -173,6 +173,9 @@ def _handle_schedule(db: Session, sched: dict, now: datetime) -> None:
                                         "planned_date = :d AND action = 'CARRYOVER_RESUMED'"),
                                    {"s": sched["id"], "d": today})
                         db.commit()
+                if record(db, sched, today, "SKIPPED_OVERLAP", active["id"],
+                          detail=f"continuing the run of {active['run_date']}"):
+                    db.commit()
                 return  # today's window belongs to the carry-over run
             ds.stop_run(db, active["id"], None)
             record(db, sched, today, "CARRYOVER_STOPPED", active["id"], detail=f"run of {active['run_date']}")
