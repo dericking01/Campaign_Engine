@@ -93,6 +93,10 @@ def counts(rid: int) -> dict:
         f"select status, count(*) from campaign.messages where campaign_run_id={rid} group by 1")}
 
 
+def audience_size(rid: int) -> int:
+    return int(stg.psql(f"select count(*) from campaign.audience_members where campaign_run_id={rid} and eligible")[0][0])
+
+
 def mock_stats() -> dict:
     return stg.mock("GET", "/admin/stats")[1]
 
@@ -226,8 +230,13 @@ def main() -> int:
     victim_status = stg.psql(f"select status, coalesce(suppression_reason,'') from campaign.messages "
                              f"where campaign_run_id={rA['id']} and customer_msisdn='{victim}'")
     pending = ("CREATED", "QUEUED", "SUBMITTING", "RETRYING")
-    check("d0_completed_after_worker_restarts", cA.get("SENT", 0) >= 190 and not any(k in pending for k in cA)
-          and not any(k in pending for k in cB) and cB.get("SENT", 0) > 0, {"A": cA, "B": cB})
+    # audience size shrinks as repeated acceptance runs use the base up under the
+    # 7-day cooldown: completeness = every eligible member reached a final state
+    sizeA, sizeB = audience_size(rA["id"]), audience_size(rB["id"])
+    check("d0_completed_after_worker_restarts",
+          cA.get("SENT", 0) + cA.get("SUPPRESSED", 0) == sizeA > 0 and not any(k in pending for k in cA)
+          and cB.get("SENT", 0) + cB.get("SUPPRESSED", 0) == sizeB > 0 and not any(k in pending for k in cB),
+          {"A": cA, "A_audience": sizeA, "B": cB, "B_audience": sizeB})
     check("final_subscriber_check_suppresses_new_subscriber",
           victim_status and victim_status[0][0] == "SUPPRESSED", victim_status)
     stg.psql(f"delete from subscription.subscribers where customer_msisdn='{victim}' and plan_code='921465_P02'")
@@ -331,7 +340,7 @@ def main() -> int:
     check("schedules_complete_after_end_date", st.get(str(B)) == "COMPLETED", st)
 
     # ---- alerts ---------------------------------------------------------------
-    otlp0 = len(stg.mock("GET", "/admin/otlp?limit=2000")[1])
+    otlp0 = len(stg.mock("GET", "/admin/otlp?limit=1000000")[1])
     compose("stop", "worker-analytics")
     fired = False
     for _ in range(40):
@@ -340,11 +349,13 @@ def main() -> int:
             fired = True
             break
         time.sleep(5)
-    recs = stg.mock("GET", "/admin/otlp?limit=2000")[1]
+    recs = stg.mock("GET", "/admin/otlp?limit=1000000")[1]
     check("alert_fires_to_existing_collector", fired and any(r.get("alert.key") == "worker_unavailable:analytics"
           and r.get("alert.state") == "firing" for r in recs), {"otlp_records_new": len(recs) - otlp0})
     call("POST", "/api/v1/system/alerts/evaluate")
-    dup = [r for r in stg.mock("GET", "/admin/otlp?limit=2000")[1] if r.get("alert.key") == "worker_unavailable:analytics"]
+    now_recs = stg.mock("GET", "/admin/otlp?limit=1000000")[1]  # newest first
+    new_recs = now_recs[: len(now_recs) - otlp0]
+    dup = [r for r in new_recs if r.get("alert.key") == "worker_unavailable:analytics"]
     check("alert_not_repeated_while_open", len(dup) == 1, {"notifications": len(dup)})
     compose("start", "worker-analytics")
     resolved = False
@@ -354,13 +365,16 @@ def main() -> int:
             resolved = True
             break
         time.sleep(5)
-    recs = stg.mock("GET", "/admin/otlp?limit=2000")[1]
+    recs = stg.mock("GET", "/admin/otlp?limit=1000000")[1]
     check("alert_recovery_notified", resolved and any(r.get("alert.key") == "worker_unavailable:analytics"
           and r.get("alert.state") == "resolved" for r in recs))
 
     # ---- reports ----------------------------------------------------------------
     rep = call("GET", f"/api/v1/reports/runs/{rA['id']}")
-    check("run_report_breakdowns", rep["gateway_accepted"] >= 190 and set(rep["by_zone"]) >= set(ZONES)
+    zones_in_run = {z for (z,) in stg.psql(f"select distinct zone from campaign.audience_members "
+                                         f"where campaign_run_id={rA['id']} and eligible")}
+    check("run_report_breakdowns", rep["gateway_accepted"] == cA.get("SENT", 0) > 0
+          and set(rep["by_zone"]) >= zones_in_run
           and rep["suppression_reasons"].get("ALREADY_SUBSCRIBED", 0) >= 1,
           {"accepted": rep["gateway_accepted"], "zones": sorted(rep["by_zone"]), "supp": rep["suppression_reasons"]})
     import urllib.request
