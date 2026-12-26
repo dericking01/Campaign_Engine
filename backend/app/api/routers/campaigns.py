@@ -1,3 +1,5 @@
+from datetime import date, datetime, time, timezone
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, field_validator
 from sqlalchemy import text
@@ -26,6 +28,9 @@ class CampaignOut(BaseModel):
     priority: int
     sender_id: str | None
     include_staff_notifications: bool
+    approval_status: str = "PENDING_APPROVAL"
+    automation_enabled: bool = False
+    archived_at: datetime | None = None
 
     model_config = {"from_attributes": True}
 
@@ -51,6 +56,7 @@ class CreateCampaignRequest(BaseModel):
     priority: int = 100
     sender_id: str | None = None
     include_staff_notifications: bool = False
+    channel_messages: dict[str, str] | None = None
 
     @field_validator("channels")
     @classmethod
@@ -100,6 +106,76 @@ def create_campaign(
     two-step lifecycle, since there's no partial-save UX yet. DRAFT remains
     a valid status for future incremental-save support.
     """
+    _validate_config(db, req)
+
+    campaign = Campaign(
+        name=req.name,
+        description=req.description,
+        channels=req.channels,
+        base_id=req.base_id,
+        product_exclusion_codes=req.product_exclusion_codes,
+        dnd_list_id=req.dnd_list_id,
+        cooldown_days=req.cooldown_days,
+        cooldown_category=req.cooldown_category,
+        zone_quota_mode=req.zone_quota_mode,
+        daily_target=req.daily_target,
+        status="CONFIGURED",
+        owner_id=current_user.id,
+        message_template=req.message_template,
+        channel_messages=req.channel_messages or None,
+        priority=req.priority,
+        sender_id=req.sender_id,
+        include_staff_notifications=req.include_staff_notifications,
+    )
+    db.add(campaign)
+    db.flush()
+    _replace_allocations(db, campaign.id, req.zone_allocations)
+    write_audit_log(
+        db,
+        actor_id=current_user.id,
+        action="campaign.create",
+        entity_type="campaign",
+        entity_id=str(campaign.id),
+        new_value={
+            "name": campaign.name,
+            "channels": campaign.channels,
+            "base_id": campaign.base_id,
+            "sender_id": campaign.sender_id,
+            "include_staff_notifications": campaign.include_staff_notifications,
+        },
+    )
+    db.commit()
+    return campaign
+
+
+def _replace_allocations(db: Session, campaign_id: int, allocations: list[ZoneAllocationIn]) -> None:
+    db.execute(text("DELETE FROM campaign.campaign_zone_allocations WHERE campaign_id = :c"), {"c": campaign_id})
+    for alloc in allocations:
+        db.add(CampaignZoneAllocation(campaign_id=campaign_id, zone_code=alloc.zone_code,
+                                      allocation_value=alloc.allocation_value))
+    db.flush()
+
+
+def _validate_config(db: Session, req: "CreateCampaignRequest") -> None:
+    from app.campaigns.content import validate_messages, validate_sender_id
+
+    err = validate_sender_id(req.sender_id)
+    if err:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, err)
+    unknown_ch = set(req.channel_messages or {}) - set(req.channels)
+    if unknown_ch:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"content given for channel(s) not selected: {unknown_ch}")
+    _, errors = validate_messages(req.channels, req.message_template, req.channel_messages)
+    if errors:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "; ".join(errors))
+    if req.cooldown_days < 0 or req.cooldown_days > 365:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "cooldown_days must be between 0 and 365")
+    if req.product_exclusion_codes:
+        known = set(db.execute(text("SELECT code FROM campaign.customer_products WHERE code = ANY(:c) AND is_active"),
+                               {"c": req.product_exclusion_codes}).scalars())
+        missing = set(req.product_exclusion_codes) - known
+        if missing:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, f"unknown or inactive product exclusion(s): {missing}")
     base = db.get(CampaignBase, req.base_id)
     if base is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "base not found")
@@ -136,47 +212,315 @@ def create_campaign(
         if total_pct > 100.0001:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Zone allocation percentages sum to {total_pct}, exceeding 100")
 
-    campaign = Campaign(
-        name=req.name,
-        description=req.description,
-        channels=req.channels,
-        base_id=req.base_id,
-        product_exclusion_codes=req.product_exclusion_codes,
-        dnd_list_id=req.dnd_list_id,
-        cooldown_days=req.cooldown_days,
-        cooldown_category=req.cooldown_category,
-        zone_quota_mode=req.zone_quota_mode,
-        daily_target=req.daily_target,
-        status="CONFIGURED",
-        owner_id=current_user.id,
-        message_template=req.message_template,
-        priority=req.priority,
-        sender_id=req.sender_id,
-        include_staff_notifications=req.include_staff_notifications,
-    )
-    db.add(campaign)
-    db.flush()
 
-    for alloc in req.zone_allocations:
-        db.add(
-            CampaignZoneAllocation(
-                campaign_id=campaign.id, zone_code=alloc.zone_code, allocation_value=alloc.allocation_value
-            )
-        )
 
-    write_audit_log(
-        db,
-        actor_id=current_user.id,
-        action="campaign.create",
-        entity_type="campaign",
-        entity_id=str(campaign.id),
-        new_value={
-            "name": campaign.name,
-            "channels": campaign.channels,
-            "base_id": campaign.base_id,
-            "sender_id": campaign.sender_id,
-            "include_staff_notifications": campaign.include_staff_notifications,
-        },
-    )
-    db.commit()
+
+# ---------------------------------------------------------------------------
+# Phase 4: full campaign management (detail, edit, duplicate, archive),
+# approval, content preview and the execution schedule.
+# ---------------------------------------------------------------------------
+
+def _campaign_or_404(db: Session, campaign_id: int) -> Campaign:
+    campaign = db.get(Campaign, campaign_id)
+    if campaign is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "campaign not found")
     return campaign
+
+
+def _schedule_row(db: Session, campaign_id: int) -> dict | None:
+    row = db.execute(text("""
+        SELECT id, schedule_type, run_date, weekdays, start_date, end_date, window_start, window_end, timezone,
+               prepare_minutes_before, continue_next_window, catch_up_missed, status
+        FROM campaign.schedules WHERE campaign_id = :c AND status IN ('ACTIVE','DISABLED')
+    """), {"c": campaign_id}).mappings().first()
+    return dict(row) if row else None
+
+
+@router.get("/{campaign_id}/detail", dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))])
+def campaign_detail(campaign_id: int, db: Session = Depends(get_db)) -> dict:
+    from app.campaigns.content import validate_messages
+    from app.services.campaign_service import active_run_id, approval_state
+    from app.services.scheduling import next_planned_dates
+
+    c = _campaign_or_404(db, campaign_id)
+    allocs = db.execute(text("SELECT zone_code, allocation_value FROM campaign.campaign_zone_allocations "
+                             "WHERE campaign_id = :c ORDER BY zone_code"), {"c": c.id}).mappings().all()
+    content_info, content_errors = validate_messages(c.channels, c.message_template, c.channel_messages)
+    sched = _schedule_row(db, c.id)
+    executions = db.execute(text("""
+        SELECT planned_date, action, campaign_run_id, detail, created_at FROM campaign.schedule_executions
+        WHERE campaign_id = :c ORDER BY created_at DESC LIMIT 30
+    """), {"c": c.id}).mappings().all()
+    return {
+        "id": c.id, "name": c.name, "description": c.description, "channels": c.channels, "base_id": c.base_id,
+        "product_exclusion_codes": c.product_exclusion_codes, "dnd_list_id": c.dnd_list_id,
+        "cooldown_days": c.cooldown_days, "cooldown_category": c.cooldown_category,
+        "zone_quota_mode": c.zone_quota_mode, "daily_target": c.daily_target, "status": c.status,
+        "message_template": c.message_template, "channel_messages": c.channel_messages or {},
+        "priority": c.priority, "sender_id": c.sender_id, "include_staff_notifications": c.include_staff_notifications,
+        "zone_allocations": [{"zone_code": a.zone_code, "allocation_value": float(a.allocation_value)} for a in allocs],
+        "approval_status": c.approval_status, "approved_by": c.approved_by, "approved_at": c.approved_at,
+        "approval_note": c.approval_note, "automation_enabled": c.automation_enabled, "archived_at": c.archived_at,
+        "approval": approval_state(db, c), "active_run_id": active_run_id(db, c.id),
+        "content": content_info, "content_errors": content_errors,
+        "schedule": sched, "next_planned_dates": next_planned_dates(sched, 5) if sched else [],
+        "schedule_executions": [dict(e) for e in executions],
+    }
+
+
+class ContentPreviewRequest(BaseModel):
+    channels: list[str]
+    message_template: str | None = None
+    channel_messages: dict[str, str] | None = None
+    sender_id: str | None = None
+
+
+@router.post("/content-preview", dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))])
+def content_preview(req: ContentPreviewRequest) -> dict:
+    """Encoding, characters and SMS segment count per channel, plus
+    validation errors - used live by the campaign editor."""
+    from app.campaigns.content import validate_messages, validate_sender_id
+
+    info, errors = validate_messages(req.channels, req.message_template, req.channel_messages)
+    sender_err = validate_sender_id(req.sender_id)
+    if sender_err:
+        errors.append(sender_err)
+    return {"channels": info, "errors": errors}
+
+
+@router.put("/{campaign_id}", response_model=CampaignOut)
+def update_campaign(
+    campaign_id: int,
+    req: CreateCampaignRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_action(Action.CAMPAIGN_CONFIGURE)),
+) -> Campaign:
+    """Edits the configuration. Refused while a run of the campaign is
+    active (the run would otherwise mix old and new configuration). An
+    approved campaign whose configuration changes returns to
+    PENDING_APPROVAL and loses automation authorisation."""
+    from app.services.campaign_service import active_run_id, campaign_config, invalidate_approval_if_changed
+
+    c = _campaign_or_404(db, campaign_id)
+    if c.archived_at is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "campaign is archived")
+    if active_run_id(db, c.id) is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "a run of this campaign is active - stop or finish it first")
+    _validate_config(db, req)
+    old = campaign_config(db, c)
+    for f in ("name", "description", "channels", "base_id", "product_exclusion_codes", "dnd_list_id", "cooldown_days",
+              "cooldown_category", "zone_quota_mode", "daily_target", "message_template", "priority", "sender_id",
+              "include_staff_notifications"):
+        setattr(c, f, getattr(req, f))
+    c.channel_messages = req.channel_messages or None
+    _replace_allocations(db, c.id, req.zone_allocations)
+    reapproval = invalidate_approval_if_changed(db, c)
+    write_audit_log(db, actor_id=current_user.id, action="campaign.update", entity_type="campaign",
+                    entity_id=str(c.id), old_value=old, new_value={**campaign_config(db, c),
+                                                                   "approval_reset": reapproval})
+    db.commit()
+    return c
+
+
+@router.post("/{campaign_id}/duplicate", response_model=CampaignOut, status_code=status.HTTP_201_CREATED)
+def duplicate_campaign(
+    campaign_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_action(Action.CAMPAIGN_CREATE)),
+) -> Campaign:
+    """Copies configuration and allocations (not the schedule, approval or
+    automation authorisation) into a new campaign pending approval."""
+    c = _campaign_or_404(db, campaign_id)
+    copy = Campaign(
+        name=f"{c.name} (copy)", description=c.description, channels=list(c.channels), base_id=c.base_id,
+        product_exclusion_codes=list(c.product_exclusion_codes or []), dnd_list_id=c.dnd_list_id,
+        cooldown_days=c.cooldown_days, cooldown_category=c.cooldown_category, zone_quota_mode=c.zone_quota_mode,
+        daily_target=c.daily_target, status="CONFIGURED", owner_id=current_user.id,
+        message_template=c.message_template, channel_messages=c.channel_messages, priority=c.priority,
+        sender_id=c.sender_id, include_staff_notifications=c.include_staff_notifications,
+    )
+    db.add(copy)
+    db.flush()
+    db.execute(text("""
+        INSERT INTO campaign.campaign_zone_allocations (campaign_id, zone_code, allocation_value)
+        SELECT :new, zone_code, allocation_value FROM campaign.campaign_zone_allocations WHERE campaign_id = :old
+    """), {"new": copy.id, "old": c.id})
+    write_audit_log(db, actor_id=current_user.id, action="campaign.duplicate", entity_type="campaign",
+                    entity_id=str(copy.id), new_value={"source_campaign_id": c.id})
+    db.commit()
+    return copy
+
+
+@router.post("/{campaign_id}/archive", response_model=CampaignOut)
+def archive_campaign(campaign_id: int, db: Session = Depends(get_db),
+                     current_user: User = Depends(require_action(Action.CAMPAIGN_CONFIGURE))) -> Campaign:
+    """Archives (history kept): refused while a run is active; cancels the
+    schedule and removes automation authorisation."""
+    from app.services.campaign_service import active_run_id
+
+    c = _campaign_or_404(db, campaign_id)
+    if active_run_id(db, c.id) is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "a run of this campaign is active - stop or finish it first")
+    c.archived_at = datetime.now(timezone.utc)
+    c.automation_enabled = False
+    db.execute(text("UPDATE campaign.schedules SET status = 'CANCELLED', is_active = false, updated_at = now() "
+                    "WHERE campaign_id = :c AND status IN ('ACTIVE','DISABLED')"), {"c": c.id})
+    write_audit_log(db, actor_id=current_user.id, action="campaign.archive", entity_type="campaign",
+                    entity_id=str(c.id))
+    db.commit()
+    return c
+
+
+@router.post("/{campaign_id}/unarchive", response_model=CampaignOut)
+def unarchive_campaign(campaign_id: int, db: Session = Depends(get_db),
+                       current_user: User = Depends(require_action(Action.CAMPAIGN_CONFIGURE))) -> Campaign:
+    c = _campaign_or_404(db, campaign_id)
+    c.archived_at = None
+    c.approval_status = "PENDING_APPROVAL"
+    write_audit_log(db, actor_id=current_user.id, action="campaign.unarchive", entity_type="campaign",
+                    entity_id=str(c.id))
+    db.commit()
+    return c
+
+
+class ApprovalRequest(BaseModel):
+    note: str | None = None
+    automation_enabled: bool = False
+
+
+@router.post("/{campaign_id}/approve", response_model=CampaignOut)
+def approve_campaign(campaign_id: int, req: ApprovalRequest, db: Session = Depends(get_db),
+                     current_user: User = Depends(require_action(Action.CAMPAIGN_APPROVE))) -> Campaign:
+    """Approves the CURRENT configuration (stored as a hash: any later edit
+    voids the approval). automation_enabled=true additionally authorises
+    the scheduler to run this campaign unattended. With
+    APPROVAL_REQUIRE_SECOND_PERSON the approver must differ from the owner."""
+    from app.campaigns.content import validate_messages
+    from app.core.config import get_settings
+    from app.services.campaign_service import approval_state
+
+    c = _campaign_or_404(db, campaign_id)
+    if c.archived_at is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "campaign is archived")
+    if get_settings().approval_require_second_person and c.owner_id == current_user.id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "the campaign owner cannot approve their own campaign")
+    _, errors = validate_messages(c.channels, c.message_template, c.channel_messages)
+    if errors:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "; ".join(errors))
+    if req.automation_enabled and _schedule_row(db, c.id) is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "configure a schedule before authorising automation")
+    st = approval_state(db, c)
+    c.approval_status = "APPROVED"
+    c.approved_by = current_user.id
+    c.approved_at = datetime.now(timezone.utc)
+    c.approved_config_hash = st["config_hash"]
+    c.approval_note = req.note
+    c.automation_enabled = req.automation_enabled
+    write_audit_log(db, actor_id=current_user.id, action="campaign.approve", entity_type="campaign",
+                    entity_id=str(c.id), new_value={"config_hash": st["config_hash"], "note": req.note,
+                                                    "automation_enabled": req.automation_enabled})
+    db.commit()
+    return c
+
+
+@router.post("/{campaign_id}/reject", response_model=CampaignOut)
+def reject_campaign(campaign_id: int, req: ApprovalRequest, db: Session = Depends(get_db),
+                    current_user: User = Depends(require_action(Action.CAMPAIGN_APPROVE))) -> Campaign:
+    """Rejects (or withdraws an approval): no new run can start; the
+    scheduler stops creating runs."""
+    c = _campaign_or_404(db, campaign_id)
+    c.approval_status = "REJECTED"
+    c.automation_enabled = False
+    c.approval_note = req.note
+    write_audit_log(db, actor_id=current_user.id, action="campaign.reject", entity_type="campaign",
+                    entity_id=str(c.id), new_value={"note": req.note})
+    db.commit()
+    return c
+
+
+class ScheduleIn(BaseModel):
+    schedule_type: str  # ONE_TIME | RECURRING
+    run_date: date | None = None
+    weekdays: list[int] | None = None  # ISO 1=Mon .. 7=Sun
+    start_date: date | None = None
+    end_date: date | None = None
+    window_start: time = time(8, 0)
+    window_end: time = time(20, 0)
+    prepare_minutes_before: int = 30
+    continue_next_window: bool = False
+    catch_up_missed: bool = False
+
+    @field_validator("schedule_type")
+    @classmethod
+    def _type(cls, v: str) -> str:
+        if v not in ("ONE_TIME", "RECURRING"):
+            raise ValueError("schedule_type must be ONE_TIME or RECURRING")
+        return v
+
+
+@router.put("/{campaign_id}/schedule")
+def set_schedule(campaign_id: int, req: ScheduleIn, db: Session = Depends(get_db),
+                 current_user: User = Depends(require_action(Action.CAMPAIGN_CONFIGURE))) -> dict:
+    """Creates or replaces the campaign's execution schedule (timezone
+    Africa/Dar_es_Salaam). Changing a schedule voids an approval."""
+    from app.services.campaign_service import invalidate_approval_if_changed
+
+    c = _campaign_or_404(db, campaign_id)
+    if c.archived_at is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "campaign is archived")
+    if req.window_end <= req.window_start:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "window_end must be after window_start (same day)")
+    if req.schedule_type == "ONE_TIME" and req.run_date is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "run_date is required for a one-time schedule")
+    if req.schedule_type == "RECURRING":
+        if not req.weekdays or any(d < 1 or d > 7 for d in req.weekdays):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "weekdays (1=Mon..7=Sun) are required")
+        if req.end_date and req.start_date and req.end_date < req.start_date:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "end_date is before start_date")
+    if not 0 <= req.prepare_minutes_before <= 720:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "prepare_minutes_before must be 0-720")
+    existing = _schedule_row(db, c.id)
+    params = {**req.model_dump(), "c": c.id, "u": current_user.id,
+              "weekdays": sorted(set(req.weekdays)) if req.weekdays else None}
+    if existing:
+        db.execute(text("""
+            UPDATE campaign.schedules SET schedule_type = :schedule_type, run_date = :run_date, weekdays = :weekdays,
+                start_date = :start_date, end_date = :end_date, window_start = :window_start,
+                window_end = :window_end, prepare_minutes_before = :prepare_minutes_before,
+                continue_next_window = :continue_next_window, catch_up_missed = :catch_up_missed,
+                updated_at = now()
+            WHERE id = :id
+        """), {**params, "id": existing["id"]})
+    else:
+        db.execute(text("""
+            INSERT INTO campaign.schedules (campaign_id, schedule_type, run_date, weekdays, start_date, end_date,
+                window_start, window_end, prepare_minutes_before, continue_next_window, catch_up_missed,
+                status, is_active, created_by)
+            VALUES (:c, :schedule_type, :run_date, :weekdays, :start_date, :end_date, :window_start, :window_end,
+                    :prepare_minutes_before, :continue_next_window, :catch_up_missed, 'ACTIVE', true, :u)
+        """), params)
+    db.flush()
+    reapproval = invalidate_approval_if_changed(db, c)
+    write_audit_log(db, actor_id=current_user.id, action="schedule.set", entity_type="campaign",
+                    entity_id=str(c.id), new_value={**req.model_dump(mode="json"), "approval_reset": reapproval})
+    db.commit()
+    return {"schedule": _schedule_row(db, c.id), "approval_reset": reapproval}
+
+
+@router.post("/{campaign_id}/schedule/{action}")
+def schedule_action(campaign_id: int, action: str, db: Session = Depends(get_db),
+                    current_user: User = Depends(require_action(Action.CAMPAIGN_CONFIGURE))) -> dict:
+    """enable | disable | cancel the schedule. Disable/cancel never touch a
+    run already in progress (stop it from the execution monitor)."""
+    target = {"enable": "ACTIVE", "disable": "DISABLED", "cancel": "CANCELLED"}.get(action)
+    if target is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "unknown schedule action")
+    sched = _schedule_row(db, campaign_id)
+    if sched is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "campaign has no schedule")
+    db.execute(text("UPDATE campaign.schedules SET status = :s, is_active = :a, updated_at = now() WHERE id = :id"),
+               {"s": target, "a": target == "ACTIVE", "id": sched["id"]})
+    write_audit_log(db, actor_id=current_user.id, action=f"schedule.{action}", entity_type="campaign",
+                    entity_id=str(campaign_id))
+    db.commit()
+    return {"schedule_status": target}
