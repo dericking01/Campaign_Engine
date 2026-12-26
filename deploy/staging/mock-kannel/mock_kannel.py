@@ -22,6 +22,10 @@ Failure injection (POST /admin/scenario, JSON):
     {"mode": "connection_refused"}        sendsms listeners closed -> ECONNREFUSED
     {"mode": "connect_timeout"}           listeners replaced by a full, never-accepting
                                           backlog -> client connect timeout
+    {"mode": "outage"}                    full gateway outage: listeners closed (new
+                                          connections refused) AND every established
+                                          keep-alive connection shut down; a request
+                                          already in flight is reset without a response
 Optional on any scenario: "match_to": "<msisdn or prefix>" (scope the rule to
 some recipients), "count": N (apply N times, then fall back to accept).
 Latency: POST /admin/latency {"base_ms": 30, "jitter_ms": 20} (default 30/20).
@@ -159,6 +163,16 @@ class SendSmsHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def setup(self):
+        super().setup()
+        with _conn_lock:
+            _open_conns.add(self.connection)
+
+    def finish(self):
+        with _conn_lock:
+            _open_conns.discard(self.connection)
+        super().finish()
+
     def do_GET(self):  # noqa: N802
         recv_ms = round(time.time() * 1000, 3)  # arrival, before simulated latency (TPS measurement)
         u = urlparse(self.path)
@@ -178,6 +192,8 @@ class SendSmsHandler(BaseHTTPRequestHandler):
             return self._reply(400, "Missing receiver number, rejected")
 
         mode = _rule_for(to)
+        if mode == "outage":
+            mode = "reset_no_accept"  # request reached a connection that is going down
         base = {"port": port, "from": sender, "to": to, "text": text, "mode": mode, "recv_ms": recv_ms}
         if mode == "reject":
             _record({**base, "http_status": 400, "accepted": False})
@@ -263,10 +279,27 @@ def _start_blackhole(port: int) -> None:
     _sms_servers[port] = [ls, *fillers]
 
 
+_open_conns: set = set()
+_conn_lock = threading.Lock()
+
+
+def _drop_established() -> int:
+    with _conn_lock:
+        conns = list(_open_conns)
+    for c in conns:
+        try:
+            c.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    return len(conns)
+
+
 def _apply_listener_mode(mode: str) -> None:
     _stop_sms_listeners()
+    if mode == "outage":
+        _drop_established()
     for p in SMS_PORTS:
-        if mode == "connection_refused":
+        if mode in ("connection_refused", "outage"):
             continue
         if mode == "connect_timeout":
             _start_blackhole(p)
@@ -336,7 +369,8 @@ class AdminHandler(BaseHTTPRequestHandler):
             with _lock:
                 _state.update(mode=mode, match_to=body.get("match_to"), count=body.get("count"),
                               delay_ms=int(body.get("delay_ms", 0)))
-            if mode in ("connection_refused", "connect_timeout") or prev in ("connection_refused", "connect_timeout"):
+            listener_modes = ("connection_refused", "connect_timeout", "outage")
+            if mode in listener_modes or prev in listener_modes:
                 _apply_listener_mode(mode)
             return self._json(200, _state)
         if path == "/admin/latency":

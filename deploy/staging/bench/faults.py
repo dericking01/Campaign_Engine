@@ -144,6 +144,13 @@ def sc_gateway_refused():
             "expect RETRYING then SENT, no FAILED_UNCONFIRMED")
 
 
+def sc_gateway_outage():
+    """Full gateway outage 30 s: new connections refused AND established keep-alive connections cut."""
+    return (lambda rid: scenario("outage"), lambda rid: scenario("accept"), 30,
+            "requests in flight at the cut become FAILED_UNCONFIRMED (never retried); everything else "
+            "RETRYING then SENT")
+
+
 def sc_gateway_503_retry_scheduler_down():
     """Gateway 503 for 2,000 submissions while the retry scheduler is stopped for 60 s."""
     def inject(rid):
