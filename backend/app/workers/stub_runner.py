@@ -54,6 +54,32 @@ _REAL_WORKER_ENTRYPOINTS = {
 }
 
 
+_next = {"tick": 0.0, "sync": 0.0}
+
+
+def _automation_step(engine) -> None:
+    """worker-rotation also hosts the autonomous scheduler tick
+    (app.services.automation_service) and the periodic subscriber
+    projection refresh. Both are idempotent and lock-protected."""
+    now = time.time()
+    if now >= _next["tick"]:
+        _next["tick"] = now + settings.automation_tick_seconds
+        try:
+            from app.services.automation_service import run_tick
+
+            run_tick(engine)
+        except Exception:
+            logger.exception("automation.tick_crashed")
+    if settings.subscription_sync_interval_minutes > 0 and now >= _next["sync"]:
+        _next["sync"] = now + settings.subscription_sync_interval_minutes * 60
+        try:
+            from app.services.subscription_service import sync_all
+
+            sync_all(engine)
+        except Exception:
+            logger.exception("subscription.periodic_sync_crashed")
+
+
 def main() -> None:
     if WORKER_TYPE in _REAL_WORKER_ENTRYPOINTS:
         import importlib
@@ -93,6 +119,8 @@ def main() -> None:
     while True:
         hb.beat()
         logger.debug("worker.heartbeat")
+        if WORKER_TYPE == "rotation":
+            _automation_step(engine)
         if maintenance_enabled and time.time() >= next_maintenance:
             try:
                 from app.maintenance.partitions import run_and_log
@@ -101,7 +129,7 @@ def main() -> None:
             except Exception:
                 logger.exception("partitions.maintenance_crashed")
             next_maintenance = time.time() + maintenance_interval
-        time.sleep(15)
+        time.sleep(5)
 
 
 if __name__ == "__main__":

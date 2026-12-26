@@ -286,3 +286,98 @@ def system_metrics(db: Session = Depends(get_db)) -> dict:
     from app.observability.snapshot import snapshot
 
     return snapshot(db)
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: master switches and automation control
+# ---------------------------------------------------------------------------
+
+_SWITCHES = ("automation_enabled", "dispatch_enabled")
+
+
+class SwitchUpdate(BaseModel):
+    enabled: bool
+    reason: str
+
+
+@router.get("/settings", dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))])
+def get_switches(db: Session = Depends(get_db)) -> dict:
+    from app.services.settings_service import automation_now, clock_offset_allowed, get_setting
+
+    rows = db.execute(text("SELECT key, value, updated_at, updated_by FROM campaign.system_settings")).mappings()
+    out = {r["key"]: {"value": r["value"], "updated_at": r["updated_at"], "updated_by": r["updated_by"]}
+           for r in rows}
+    return {
+        "switches": {k: bool(out.get(k, {}).get("value", False)) for k in _SWITCHES},
+        "settings": out,
+        "environment": settings.environment,
+        "automation_clock": automation_now(db).isoformat(),
+        "clock_offset_seconds": get_setting(db, "automation_clock_offset_seconds", 0) if clock_offset_allowed() else 0,
+        "projection_max_age_hours": settings.subscription_projection_max_age_hours,
+        "tps_safety_margin_pct": settings.dispatch_tps_safety_margin_pct,
+    }
+
+
+@router.put("/settings/{key}")
+def set_switch(key: str, req: SwitchUpdate, db: Session = Depends(get_db),
+               current_user: User = Depends(require_action(Action.SYSTEM_CONFIGURE))) -> dict:
+    """Master kill switches. dispatch_enabled=false stops every gateway
+    submission within seconds (dispatchers pause their Kafka assignment;
+    nothing is lost - commands wait in Kafka). automation_enabled=false
+    stops the scheduler from creating or starting runs."""
+    from app.services.settings_service import get_setting, set_setting
+
+    if key not in _SWITCHES:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "unknown switch")
+    if len(req.reason.strip()) < 5:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "a reason is required")
+    old = get_setting(db, key, False)
+    set_setting(db, key, req.enabled, current_user.id)
+    write_audit_log(db, actor_id=current_user.id, action=f"system.{key}", entity_type="system_setting",
+                    entity_id=key, old_value={"enabled": old}, new_value={"enabled": req.enabled},
+                    reason=req.reason.strip())
+    db.commit()
+    return {"key": key, "enabled": req.enabled}
+
+
+class ClockOffset(BaseModel):
+    offset_seconds: float
+
+
+@router.put("/automation/clock-offset")
+def set_clock_offset(req: ClockOffset, db: Session = Depends(get_db),
+                     current_user: User = Depends(require_action(Action.SYSTEM_CONFIGURE))) -> dict:
+    """STAGING ONLY - shifts the scheduler clock to simulate consecutive
+    days. Refused when ENVIRONMENT=production."""
+    from app.services.settings_service import automation_now, clock_offset_allowed, set_setting
+
+    if not clock_offset_allowed():
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "clock offset is disabled in production")
+    set_setting(db, "automation_clock_offset_seconds", req.offset_seconds, current_user.id)
+    write_audit_log(db, actor_id=current_user.id, action="system.automation_clock_offset",
+                    entity_type="system_setting", entity_id="automation_clock_offset_seconds",
+                    new_value={"offset_seconds": req.offset_seconds})
+    db.commit()
+    return {"offset_seconds": req.offset_seconds, "automation_clock": automation_now(db).isoformat()}
+
+
+@router.post("/automation/tick", dependencies=[Depends(require_action(Action.SYSTEM_CONFIGURE))])
+def automation_tick() -> dict:
+    """Runs one scheduler pass now (the same lock-protected pass
+    worker-rotation runs every AUTOMATION_TICK_SECONDS)."""
+    from app.core.db import engine
+    from app.services.automation_service import run_tick
+
+    return run_tick(engine)
+
+
+@router.get("/automation/executions", dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))])
+def automation_executions(limit: int = 100, campaign_id: int | None = None, db: Session = Depends(get_db)) -> list:
+    rows = db.execute(text("""
+        SELECT e.id, e.schedule_id, e.campaign_id, c.name AS campaign_name, e.planned_date, e.action,
+               e.campaign_run_id, e.detail, e.created_at
+        FROM campaign.schedule_executions e JOIN campaign.campaigns c ON c.id = e.campaign_id
+        WHERE (CAST(:c AS bigint) IS NULL OR e.campaign_id = :c)
+        ORDER BY e.created_at DESC, e.id DESC LIMIT :n
+    """), {"c": campaign_id, "n": min(max(limit, 1), 1000)}).mappings().all()
+    return [dict(r) for r in rows]
