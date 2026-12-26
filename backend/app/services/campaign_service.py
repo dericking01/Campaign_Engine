@@ -21,6 +21,76 @@ from app.rotation.engine import rotate_zone, zone_already_processed
 
 logger = get_logger(component="campaign_service")
 
+ACTIVE_RUN_STATUSES = ("PENDING", "AUDIENCE_GENERATING", "READY", "SCHEDULED", "RUNNING", "PAUSED")
+
+
+class CampaignNotRunnable(ValueError):
+    """The campaign cannot get a new run or start one (archived, not approved,
+    configuration changed since approval, or another run active)."""
+
+
+def active_run_id(db: Session, campaign_id: int) -> int | None:
+    return db.execute(
+        text("SELECT id FROM campaign.campaign_runs WHERE campaign_id = :c AND status = ANY(:s) LIMIT 1"),
+        {"c": campaign_id, "s": list(ACTIVE_RUN_STATUSES)},
+    ).scalar()
+
+
+def campaign_config(db: Session, campaign: Campaign) -> dict:
+    """Everything that changes what is sent, to whom or when - the input of
+    the approval hash (app.campaigns.content.config_hash)."""
+    allocs = db.execute(
+        text("SELECT zone_code, allocation_value FROM campaign.campaign_zone_allocations "
+             "WHERE campaign_id = :c ORDER BY zone_code"), {"c": campaign.id}).all()
+    sched = db.execute(
+        text("""SELECT schedule_type, run_date, weekdays, start_date, end_date, window_start, window_end,
+                       timezone, prepare_minutes_before, continue_next_window, catch_up_missed
+                FROM campaign.schedules WHERE campaign_id = :c AND status IN ('ACTIVE','DISABLED')"""),
+        {"c": campaign.id}).mappings().first()
+    return {
+        "channels": sorted(campaign.channels or []), "base_id": campaign.base_id,
+        "product_exclusion_codes": sorted(campaign.product_exclusion_codes or []),
+        "dnd_list_id": campaign.dnd_list_id, "cooldown_days": campaign.cooldown_days,
+        "cooldown_category": campaign.cooldown_category, "zone_quota_mode": campaign.zone_quota_mode,
+        "daily_target": campaign.daily_target, "message_template": campaign.message_template,
+        "channel_messages": campaign.channel_messages or {}, "sender_id": campaign.sender_id,
+        "include_staff_notifications": campaign.include_staff_notifications,
+        "allocations": [[a.zone_code, float(a.allocation_value)] for a in allocs],
+        "schedule": dict(sched) if sched else None,
+    }
+
+
+def approval_state(db: Session, campaign: Campaign) -> dict:
+    from app.campaigns.content import config_hash
+
+    current = config_hash(campaign_config(db, campaign))
+    approved = campaign.approval_status == "APPROVED" and campaign.approved_config_hash == current
+    changed = campaign.approval_status == "APPROVED" and not approved
+    return {"approved": approved, "changed_since_approval": changed, "config_hash": current}
+
+
+def assert_runnable(db: Session, campaign: Campaign) -> None:
+    """Gate for every run start (manual or scheduled): the campaign must be
+    approved and unchanged since approval."""
+    if campaign.archived_at is not None:
+        raise CampaignNotRunnable("campaign is archived")
+    st = approval_state(db, campaign)
+    if st["changed_since_approval"]:
+        raise CampaignNotRunnable("campaign configuration changed since approval - re-approval required")
+    if not st["approved"]:
+        raise CampaignNotRunnable(f"campaign is not approved (status {campaign.approval_status})")
+
+
+def invalidate_approval_if_changed(db: Session, campaign: Campaign) -> bool:
+    """After an edit: an approved campaign whose configuration changed goes
+    back to PENDING_APPROVAL (and loses automation authorisation)."""
+    st = approval_state(db, campaign)
+    if st["changed_since_approval"]:
+        campaign.approval_status = "PENDING_APPROVAL"
+        campaign.automation_enabled = False
+        return True
+    return False
+
 
 def _current_base_version_id(db: Session, base_id: int) -> int:
     version = db.execute(
@@ -57,13 +127,21 @@ def _resolve_zone_quotas(campaign: Campaign, allocations: list[CampaignZoneAlloc
     return quotas
 
 
-def create_run_and_request_audience(db: Session, campaign_id: int, run_date: date) -> CampaignRun:
+def create_run_and_request_audience(db: Session, campaign_id: int, run_date: date, *,
+                                    schedule_id: int | None = None, trigger: str = "MANUAL") -> CampaignRun:
     """Creates the campaign_run row and writes the outbox event that
     triggers worker-audience - the API-side half of the flow, mirroring
-    how imports request staging."""
+    how imports request staging. Refused for archived campaigns and while
+    another run of the campaign is active (also DB-enforced)."""
     from app.services.outbox import write_event
 
-    campaign_run = CampaignRun(campaign_id=campaign_id, run_date=run_date, status="PENDING")
+    campaign = db.get(Campaign, campaign_id)
+    if campaign is None or campaign.archived_at is not None:
+        raise CampaignNotRunnable("campaign is archived or does not exist")
+    if active_run_id(db, campaign_id) is not None:
+        raise CampaignNotRunnable("another run of this campaign is still active")
+    campaign_run = CampaignRun(campaign_id=campaign_id, run_date=run_date, status="PENDING",
+                               schedule_id=schedule_id, trigger=trigger)
     db.add(campaign_run)
     db.flush()
 

@@ -30,6 +30,7 @@ message is never put back to QUEUED, because it may have been sent.
 
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -90,6 +91,8 @@ def request_run_start(db: Session, campaign_run_id: int, actor_id: int | None = 
     if run.status not in RUNNABLE_STATUSES:
         raise ValueError(f"campaign_run {campaign_run_id} is '{run.status}', not ready to start")
     campaign = db.get(Campaign, run.campaign_id)
+    from app.services.campaign_service import assert_runnable
+    assert_runnable(db, campaign)  # approved and unchanged since approval (raises CampaignNotRunnable)
     stale = elig.projection_freshness(db, list(campaign.product_exclusion_codes or []))
     if stale:
         raise ValueError(str(elig.ProjectionStale(stale)) + " - run a subscriber sync first")
@@ -189,6 +192,7 @@ def queue_run_messages(db: Session, campaign_run_id: int) -> int:
     params = {
         "run_id": campaign_run_id,
         "message_body": campaign.message_template,
+        "channel_messages": json.dumps(campaign.channel_messages or {}),
         "channels": campaign.channels,
         "sender_id_override": campaign.sender_id,
     }
@@ -198,7 +202,8 @@ def queue_run_messages(db: Session, campaign_run_id: int) -> int:
         text("""
             INSERT INTO campaign.messages
                 (campaign_run_id, customer_msisdn, channel, status, message_body, sender_id)
-            SELECT :run_id, am.customer_msisdn, ch.channel, 'CREATED', :message_body,
+            SELECT :run_id, am.customer_msisdn, ch.channel, 'CREATED',
+                   COALESCE(NULLIF(CAST(:channel_messages AS jsonb) ->> ch.channel, ''), :message_body),
                    COALESCE(:sender_id_override, cc.sender_id)
             FROM campaign.audience_members am
             CROSS JOIN unnest(CAST(:channels AS text[])) AS ch(channel)
@@ -215,7 +220,8 @@ def queue_run_messages(db: Session, campaign_run_id: int) -> int:
             text("""
                 INSERT INTO campaign.messages
                     (campaign_run_id, customer_msisdn, channel, status, message_body, sender_id)
-                SELECT :run_id, sc.msisdn, ch.channel, 'CREATED', :message_body,
+                SELECT :run_id, sc.msisdn, ch.channel, 'CREATED',
+                       COALESCE(NULLIF(CAST(:channel_messages AS jsonb) ->> ch.channel, ''), :message_body),
                        COALESCE(:sender_id_override, cc.sender_id)
                 FROM campaign.staff_contacts sc
                 CROSS JOIN unnest(CAST(:channels AS text[])) AS ch(channel)
@@ -291,6 +297,8 @@ def resume_run(db: Session, campaign_run_id: int, actor_id: int | None = None) -
     if run is None or run.status != "PAUSED":
         return -1
     campaign = db.get(Campaign, run.campaign_id)
+    from app.services.campaign_service import assert_runnable
+    assert_runnable(db, campaign)  # approved and unchanged since approval (raises CampaignNotRunnable)
     stale = elig.projection_freshness(db, list(campaign.product_exclusion_codes or []))
     if stale:
         raise ValueError(str(elig.ProjectionStale(stale)) + " - run a subscriber sync first")
