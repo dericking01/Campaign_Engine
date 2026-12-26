@@ -29,6 +29,9 @@ class Action(StrEnum):
     USER_MANAGE = "user:manage"
     SYSTEM_CONFIGURE = "system:configure"
     STAFF_MANAGE = "staff:manage"
+    CAMPAIGN_APPROVE = "campaign:approve"
+    PII_VIEW = "customer:pii_view"
+    MESSAGE_RECONCILE = "message:reconcile"
 
 
 def role_can(granted_actions: set[str], action: Action) -> bool:

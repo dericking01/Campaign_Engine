@@ -1,6 +1,6 @@
-from datetime import date, datetime
+from datetime import date, datetime, time
 
-from sqlalchemy import ARRAY, BigInteger, ForeignKey, Integer, Numeric, String, func
+from sqlalchemy import ARRAY, BigInteger, ForeignKey, Integer, Numeric, SmallInteger, String, Time, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -32,6 +32,16 @@ class Campaign(Base, TimestampMixin):
     """Overrides every dispatched channel's sender ID for this campaign
     when set; falls back to channel_configs.sender_id per-channel when
     null (see app.services.dispatch_service.queue_run_messages)."""
+    channel_messages: Mapped[dict | None] = mapped_column(JSONB)
+    """Per-channel message body {"SMS": ..., "IVR": ..., "DOCTOR": ...};
+    a channel without an entry falls back to message_template."""
+    approval_status: Mapped[str] = mapped_column(String, nullable=False, server_default="PENDING_APPROVAL")
+    approved_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("campaign.users.id"))
+    approved_at: Mapped[datetime | None]
+    approved_config_hash: Mapped[str | None] = mapped_column(String)
+    approval_note: Mapped[str | None] = mapped_column(String)
+    automation_enabled: Mapped[bool] = mapped_column(nullable=False, server_default="false")
+    archived_at: Mapped[datetime | None]
     include_staff_notifications: Mapped[bool] = mapped_column(nullable=False, server_default="false")
     """When true, every active app.models.staff.StaffContact is snapshotted
     into this run's messages alongside the real audience, for compliance
@@ -73,6 +83,8 @@ class CampaignRun(Base, TimestampMixin):
     status_reason: Mapped[str | None] = mapped_column(String)
     dispatch_published_at: Mapped[datetime | None]
     finalized_at: Mapped[datetime | None]
+    schedule_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("campaign.schedules.id"))
+    trigger: Mapped[str] = mapped_column(String, nullable=False, server_default="MANUAL")
 
 
 class Schedule(Base, TimestampMixin):
@@ -86,6 +98,18 @@ class Schedule(Base, TimestampMixin):
     cron_expr: Mapped[str | None] = mapped_column(String)
     run_at: Mapped[datetime | None]
     is_active: Mapped[bool] = mapped_column(nullable=False, server_default="true")
+    timezone: Mapped[str] = mapped_column(String, nullable=False, server_default="Africa/Dar_es_Salaam")
+    run_date: Mapped[date | None]
+    weekdays: Mapped[list[int] | None] = mapped_column(ARRAY(SmallInteger))
+    start_date: Mapped[date | None]
+    end_date: Mapped[date | None]
+    window_start: Mapped[time] = mapped_column(Time, nullable=False, server_default="08:00")
+    window_end: Mapped[time] = mapped_column(Time, nullable=False, server_default="20:00")
+    prepare_minutes_before: Mapped[int] = mapped_column(Integer, nullable=False, server_default="30")
+    continue_next_window: Mapped[bool] = mapped_column(nullable=False, server_default="false")
+    catch_up_missed: Mapped[bool] = mapped_column(nullable=False, server_default="false")
+    status: Mapped[str] = mapped_column(String, nullable=False, server_default="ACTIVE")
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("campaign.users.id"))
 
 
 class RotationState(Base):
