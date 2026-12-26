@@ -11,6 +11,7 @@ from app.api.routers import (
     health,
     imports,
     messages,
+    reports,
     roles,
     runs,
     staff,
@@ -31,6 +32,7 @@ api_router.include_router(runs.router)
 api_router.include_router(audience.router)
 api_router.include_router(messages.router)
 api_router.include_router(analytics.router)
+api_router.include_router(reports.router)
 api_router.include_router(audit.router)
 api_router.include_router(system.router)
 api_router.include_router(staff.router)
