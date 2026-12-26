@@ -75,7 +75,18 @@ def create_run(
     )
     if existing is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "a run already exists for this campaign and run_date")
-    return create_run_and_request_audience(db, req.campaign_id, req.run_date)
+    from sqlalchemy.exc import IntegrityError
+
+    from app.services.campaign_service import CampaignNotRunnable
+
+    try:
+        return create_run_and_request_audience(db, req.campaign_id, req.run_date)
+    except CampaignNotRunnable as exc:
+        db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    except IntegrityError as exc:  # concurrent request won the one-active-run index
+        db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, "another run of this campaign is still active") from exc
 
 
 @router.post("/{run_id}/start")
