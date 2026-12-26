@@ -156,7 +156,7 @@ def main() -> int:
         w = csv.writer(g)
         w.writerow(rows[0])
         w.writerows(rows[1:4801])
-        rnd = random.Random(7)
+        rnd = random.Random(time.time_ns())  # new content -> new file hash -> a real new import
         for _ in range(150):
             w.writerow([f"255799{rnd.randrange(10**6):06d}", rnd.choice(ZONES), "R1", "F", "30", "LOW"])
     shutil.copy(OUT / fname, INCOMING / fname)
@@ -218,7 +218,8 @@ def main() -> int:
     ok = tick_until(A, 0, "STARTED") and tick_until(B, 0, "STARTED")
     check("d0_started_in_window", ok)
     time.sleep(1)
-    compose("restart", "worker-dispatch-sms-1", "worker-rotation")  # worker restarts mid-run
+    subprocess.run(["docker", "restart", f"{stg.PROJECT}-worker-dispatch-sms-1", f"{stg.PROJECT}-worker-rotation-1"],
+                   check=True, stdout=subprocess.DEVNULL)  # worker restarts mid-run
     for r_ in (rA, rB):
         wait_status(r_["id"], ("COMPLETED",), timeout=900)
     cA, cB = counts(rA["id"]), counts(rB["id"])
