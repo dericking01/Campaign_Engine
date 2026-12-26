@@ -64,35 +64,43 @@ _fresh_lock = threading.Lock()
 
 def projection_freshness(db: Session, product_codes: list[str], *, cache_seconds: float = 0) -> dict[str, str]:
     """Returns {product_code: reason} for every excluded product whose
-    projection is stale or has never synced successfully; {} = fresh."""
+    projection is stale or has never synced successfully; {} = fresh.
+
+    cache_seconds caches the sync *timestamps*, never the verdict: the age
+    is recomputed against the current time on every call, so a cached
+    "fresh" can never outlive the configured maximum age. The cache can only
+    delay noticing a newer successful sync (the fail-closed direction)."""
     codes = tuple(sorted(set(product_codes or [])))
     if not codes or not settings.eligibility_fail_closed_when_stale:
         return {}
+    last: dict[str, datetime | None] | None = None
     if cache_seconds:
         with _fresh_lock:
             hit = _fresh_cache.get(codes)
             if hit and time.time() - hit[0] < cache_seconds:
-                return hit[1]
-    rows = db.execute(
-        text("""
-            SELECT p.code, s.last_success_at
-            FROM unnest(CAST(:codes AS text[])) AS p(code)
-            LEFT JOIN campaign.subscription_sync_status s ON s.product_code = p.code
-        """),
-        {"codes": list(codes)},
-    ).all()
+                last = hit[1]
+    if last is None:
+        rows = db.execute(
+            text("""
+                SELECT p.code, s.last_success_at
+                FROM unnest(CAST(:codes AS text[])) AS p(code)
+                LEFT JOIN campaign.subscription_sync_status s ON s.product_code = p.code
+            """),
+            {"codes": list(codes)},
+        ).all()
+        last = {r.code: r.last_success_at for r in rows}
+        if cache_seconds:
+            with _fresh_lock:
+                _fresh_cache[codes] = (time.time(), last)
     now = datetime.now(timezone.utc)
     stale: dict[str, str] = {}
-    for r in rows:
-        if r.last_success_at is None:
-            stale[r.code] = "never synced"
+    for code, ts in last.items():
+        if ts is None:
+            stale[code] = "never synced"
         else:
-            age_h = (now - r.last_success_at).total_seconds() / 3600
+            age_h = (now - ts).total_seconds() / 3600
             if age_h > settings.subscription_projection_max_age_hours:
-                stale[r.code] = f"last success {age_h:.1f}h ago"
-    if cache_seconds:
-        with _fresh_lock:
-            _fresh_cache[codes] = (time.time(), stale)
+                stale[code] = f"last success {age_h:.1f}h ago"
     return stale
 
 
