@@ -123,9 +123,16 @@ def run() -> None:
     hb = Heartbeat("ingestion")
     hb.start_background()
 
+    from app.kafka.watchdog import ConsumerWatchdog
+    watchdog = ConsumerWatchdog(consumer, "ingestion")
     try:
         while True:
+            if watchdog.check():
+                consumer.close()
+                raise SystemExit(75)  # restart with a fresh Kafka client (see app.kafka.watchdog)
             msg = consumer.poll(timeout=1.0)
+            if msg is not None:
+                watchdog.progressed()
             if msg is None:
                 continue
             if msg.error():

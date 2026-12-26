@@ -47,6 +47,7 @@ from app.redis.ratelimit import RateLimiterUnavailable, acquire_blocking, stale_
 from app.services import dispatch_service as ds
 from app.services import eligibility_service as elig
 from app.workers.runtime import (
+    WATCHDOG_EXIT_CODE,
     Heartbeat,
     backoff_delay,
     install_signal_handlers,
@@ -181,6 +182,9 @@ class DispatchWorker:
         )
         self.failures = 0
         self.paused_runs: set[int] = set()
+        from app.kafka.watchdog import ConsumerWatchdog
+        self.watchdog = ConsumerWatchdog(self.consumer, WORKER_TYPE)
+        self.exit_code = 0
 
     # -- batch processing --------------------------------------------------
     def _handle_run(self, run_id: int, recs: list[Record]) -> list:
@@ -284,10 +288,15 @@ class DispatchWorker:
         try:
             while not shutdown_requested():
                 self.hb.beat()
+                reason = self.watchdog.check()
+                if reason:
+                    self.exit_code = WATCHDOG_EXIT_CODE  # restart with a fresh Kafka client
+                    break
                 msgs = self.consumer.consume(num_messages=settings.dispatch_batch_size, timeout=1.0)
                 msgs = [m for m in msgs if not m.error()] if msgs else []
                 if not msgs:
                     continue
+                self.watchdog.progressed()
                 recs = self.process_batch(msgs)
                 unresolved = self.commit_and_rewind(recs)
                 if unresolved:
@@ -324,6 +333,8 @@ class DispatchWorker:
             kannel.close_client()
             close_producer()
             logger.info("dispatch_worker.stopped")
+        if self.exit_code:
+            raise SystemExit(self.exit_code)
 
 
 def run() -> None:

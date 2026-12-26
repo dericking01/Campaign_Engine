@@ -45,6 +45,9 @@ logger = get_logger(component="worker_runtime")
 _shutdown = threading.Event()
 
 
+WATCHDOG_EXIT_CODE = 75  # EX_TEMPFAIL: restart me (see app.kafka.watchdog)
+
+
 def install_signal_handlers() -> None:
     def _handler(signum, _frame):
         logger.info("worker.shutdown_requested", signal=signum)
@@ -170,6 +173,9 @@ class ReliableConsumer:
         }
         conf.update(extra_config or {})
         self.consumer = Consumer(conf)
+        from app.kafka.watchdog import ConsumerWatchdog
+        self.watchdog = ConsumerWatchdog(self.consumer, worker_type)
+        self.exit_code = 0
 
     # -- rebalance --------------------------------------------------------
     def _on_assign(self, consumer, partitions):
@@ -302,7 +308,13 @@ class ReliableConsumer:
         try:
             while not shutdown_requested():
                 self.hb.beat()
+                reason = self.watchdog.check()
+                if reason:
+                    self.exit_code = WATCHDOG_EXIT_CODE  # Docker restarts us with a fresh client
+                    break
                 msg = self.consumer.poll(1.0)
+                if msg is not None:
+                    self.watchdog.progressed()
                 if msg is None:
                     if on_idle:
                         on_idle()
@@ -320,3 +332,5 @@ class ReliableConsumer:
             except Exception:  # noqa: BLE001
                 pass
             logger.info("consumer.stopped", worker_type=self.worker_type)
+        if self.exit_code:
+            raise SystemExit(self.exit_code)
