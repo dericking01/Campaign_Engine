@@ -139,3 +139,40 @@ def sync_status(db: Session) -> list[dict]:
         """)
     ).mappings().all()
     return [dict(r) for r in rows]
+
+
+SYNC_LOCK_KEY = 0x0CA3_5C01
+
+
+def products_in_use(db: Session) -> list[str]:
+    """Exclusion products of every non-archived campaign (the generic
+    AFYACALL_SUBSCRIBER default included)."""
+    rows = db.execute(text("""
+        SELECT DISTINCT unnest(product_exclusion_codes) FROM campaign.campaigns WHERE archived_at IS NULL
+    """)).scalars().all()
+    return sorted(set(rows) | {"AFYACALL_SUBSCRIBER"})
+
+
+def sync_all(engine) -> list[dict]:
+    """Periodic refresh (hourly by default, worker-rotation) of every
+    product in use, one at a time, under a cluster-wide advisory lock."""
+    from sqlalchemy.orm import Session as _S
+
+    out: list[dict] = []
+    with engine.connect() as conn:
+        if not conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": SYNC_LOCK_KEY}).scalar():
+            conn.rollback()
+            return out
+        conn.commit()
+        try:
+            with _S(bind=engine) as db:
+                for code in products_in_use(db):
+                    db.rollback()
+                    try:
+                        out.append(sync_subscriptions(db, code))
+                    except Exception:  # noqa: BLE001 - recorded in subscription_sync_status; others still run
+                        logger.warning("subscription.periodic_sync_product_failed", product_code=code)
+        finally:
+            conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": SYNC_LOCK_KEY})
+            conn.commit()
+    return out

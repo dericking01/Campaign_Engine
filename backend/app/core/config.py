@@ -96,6 +96,28 @@ class Settings(BaseSettings):
     # Fail closed (no audience generation / no submission) when the subscriber
     # projection is older than this or has never been synced successfully.
     subscription_projection_max_age_hours: float = 48.0
+
+    # --- Automation / sync / alerts (Phase 3-4) ---
+    # Scheduler tick (hosted by worker-rotation). Both master switches live
+    # in campaign.system_settings and start FALSE (migration 0015).
+    automation_tick_seconds: int = 30
+    # A planned run not created by window_start + this is MISSED and skipped
+    # (unless the schedule sets catch_up_missed).
+    automation_missed_grace_minutes: int = 15
+    # Hourly subscriber projection refresh (plus a refresh before every
+    # scheduled preparation). 0 disables the periodic sync.
+    subscription_sync_interval_minutes: int = 60
+    # Final source check: immediately before submission, re-check the batch
+    # against the live subscriber table, catching customers who subscribed
+    # between projection refreshes. Fails closed (batch deferred) on error.
+    dispatch_final_subscriber_check: bool = True
+    # Approval: the campaign owner cannot approve their own campaign.
+    approval_require_second_person: bool = False
+    # Alerts -> the existing AfyaCall OpenTelemetry collector (OTLP/HTTP
+    # JSON logs). Empty = alerts are only stored and shown in the portal.
+    alert_otlp_logs_url: str = ""
+    alert_evaluate_seconds: int = 60
+    alert_renotify_minutes: int = 60
     eligibility_fail_closed_when_stale: bool = True
 
     # --- Auth ---

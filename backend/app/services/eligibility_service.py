@@ -144,7 +144,15 @@ def load_dispatch_candidates(db: Session, campaign_run_id: int, message_ids: lis
                            WHERE d.customer_msisdn = m.customer_msisdn AND d.is_active) AS is_dnd,
                    EXISTS (SELECT 1 FROM campaign.customer_subscription_state s
                            WHERE s.customer_msisdn = m.customer_msisdn AND s.is_subscribed
-                             AND s.product_code = ANY(c.product_exclusion_codes)) AS is_subscribed,
+                             AND s.product_code = ANY(c.product_exclusion_codes))
+                   -- Final source check (DISPATCH_FINAL_SUBSCRIBER_CHECK): the live
+                   -- subscriber table, for customers who subscribed since the last
+                   -- projection refresh. Uses uk_subscribers_msisdn_plan.
+                   OR (:final_check AND EXISTS (
+                           SELECT 1 FROM campaign.customer_products p
+                           JOIN subscription.subscribers b
+                             ON b.customer_msisdn = m.customer_msisdn AND b.plan_code LIKE p.plan_code_pattern
+                           WHERE p.code = ANY(c.product_exclusion_codes) AND p.is_active)) AS is_subscribed,
                    EXISTS (SELECT 1 FROM campaign.cooldown_state cd
                            WHERE cd.customer_msisdn = m.customer_msisdn
                              AND cd.campaign_category = COALESCE(c.cooldown_category, :default_cat)
@@ -155,7 +163,8 @@ def load_dispatch_candidates(db: Session, campaign_run_id: int, message_ids: lis
             JOIN campaign.campaigns c ON c.id = r.campaign_id
             WHERE m.campaign_run_id = :rid AND m.id = ANY(CAST(:ids AS bigint[]))
         """),
-        {"rid": campaign_run_id, "ids": message_ids, "default_cat": DEFAULT_COOLDOWN_CATEGORY},
+        {"rid": campaign_run_id, "ids": message_ids, "default_cat": DEFAULT_COOLDOWN_CATEGORY,
+         "final_check": settings.dispatch_final_subscriber_check},
     ).all()
     out = []
     for r in rows:
