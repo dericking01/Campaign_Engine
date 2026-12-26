@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Campaign Engine backup (02:30 EAT)
+
+[Timer]
+OnCalendar=*-*-* 02:30:00 Africa/Dar_es_Salaam
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

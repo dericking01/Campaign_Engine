@@ -1,0 +1,16 @@
+# Campaign Engine: daily campaign-schema backup + verified restore.
+# NOT installed automatically - installation on the production host needs
+# owner approval (release checklist). Install:
+#   sudo cp deploy/systemd/campaign-backup.* /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now campaign-backup.timer
+[Unit]
+Description=Campaign Engine campaign-schema backup with verified restore
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/derrick/AfyaForge/afyacall-campaign-engine
+ExecStart=/home/derrick/AfyaForge/afyacall-campaign-engine/deploy/scripts/backup_and_verify.sh /home/derrick/AfyaForge/backups/campaign-engine 14
+Nice=10
+IOSchedulingClass=idle
