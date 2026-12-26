@@ -145,6 +145,21 @@ def _keys(channel: str) -> list[str]:
     return [f"{KEY_PREFIX}:channel:{c}:tat", f"{KEY_PREFIX}:channel:{c}:sec:", f"{KEY_PREFIX}:global:sec:"]
 
 
+def effective_factor() -> float:
+    """Share of each configured cap the limiter actually reserves."""
+    margin = min(max(settings.dispatch_tps_safety_margin_pct, 0.0), 50.0)
+    return 1.0 - margin / 100.0
+
+
+def effective_limits() -> dict:
+    """Configured vs effective (after the safety margin) caps - for the
+    metrics endpoint and the release checklist."""
+    lim, f = get_limits(), effective_factor()
+    return {"margin_pct": round((1 - f) * 100, 2), "global": {"configured": lim.global_tps,
+            "effective": round(lim.global_tps * f, 2)},
+            "channels": {c: {"configured": v, "effective": round(v * f, 2)} for c, v in lim.channel.items()}}
+
+
 def reserve(channel: str) -> tuple[bool, float]:
     """One atomic reservation attempt. Returns (reserved, seconds): when
     reserved, seconds = how long to wait until the reserved slot; when not,
@@ -154,8 +169,9 @@ def reserve(channel: str) -> tuple[bool, float]:
     rate = limits.channel.get(channel)
     if not rate:
         raise RateLimiterUnavailable(f"no active TPS allocation for channel {channel}")
+    factor = effective_factor()
     r = get_redis()
-    args = [rate, limits.global_tps, MAX_AHEAD_SECONDS, KEY_TTL_SECONDS]
+    args = [rate * factor, limits.global_tps * factor, MAX_AHEAD_SECONDS, KEY_TTL_SECONDS]
     try:
         if _script_sha is None:
             _script_sha = r.script_load(_RESERVE_SCRIPT)

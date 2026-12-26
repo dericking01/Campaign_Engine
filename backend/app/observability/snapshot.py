@@ -37,6 +37,11 @@ def _tps(series: list[int]) -> dict:
     }
 
 
+def _factor() -> float:
+    from app.redis.ratelimit import effective_factor
+    return effective_factor()
+
+
 def throughput(db: Session) -> dict:
     limits = {
         r.channel: r.tps_allocation
@@ -52,11 +57,14 @@ def throughput(db: Session) -> dict:
         total = [a + b for a, b in zip(total, req, strict=True)]
         out[ch] = {
             "limit_tps": limits.get(ch),
+            "effective_limit_tps": round(float(limits[ch]) * _factor(), 2) if limits.get(ch) else None,
             "gateway_requests": _tps(req),
             "accepted": _tps(sent),
             "series_60s": req,
         }
-    out["GLOBAL"] = {"limit_tps": get_settings().global_tps_limit, "gateway_requests": _tps(total)}
+    g = get_settings().global_tps_limit
+    out["GLOBAL"] = {"limit_tps": g, "effective_limit_tps": round(g * _factor(), 2),
+                     "gateway_requests": _tps(total)}
     return out
 
 

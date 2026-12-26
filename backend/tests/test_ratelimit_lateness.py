@@ -83,3 +83,25 @@ def test_script_reloaded_after_redis_restart(monkeypatch):
     ratelimit.set_limits_for_tests({"SMS": 140.0}, 200.0)
     assert ratelimit.reserve("SMS") == (True, 0.0)
     assert fake.loaded == 2 and fake.calls == 2
+
+
+def test_safety_margin_lowers_reserved_rates(monkeypatch):
+    seen = {}
+
+    class FakeRedis:
+        def script_load(self, _):
+            return "sha"
+
+        def evalsha(self, sha, n, *a):
+            seen["args"] = a[n:]
+            return [1, "0.0"]
+
+    monkeypatch.setattr(ratelimit, "get_redis", lambda: FakeRedis())
+    monkeypatch.setattr(ratelimit, "_script_sha", None)
+    monkeypatch.setattr(ratelimit, "_limits", None)
+    monkeypatch.setattr(ratelimit.settings, "dispatch_tps_safety_margin_pct", 4.0)
+    ratelimit.set_limits_for_tests({"SMS": 140.0}, 200.0)
+    ratelimit.reserve("SMS")
+    assert abs(seen["args"][0] - 134.4) < 1e-9 and abs(seen["args"][1] - 192.0) < 1e-9
+    eff = ratelimit.effective_limits()
+    assert eff["channels"]["SMS"] == {"configured": 140.0, "effective": 134.4}

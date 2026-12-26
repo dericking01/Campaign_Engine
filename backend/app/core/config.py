@@ -73,6 +73,13 @@ class Settings(BaseSettings):
     # wakes more than this after it - keeps every 1-second window at the
     # gateway within the TPS cap despite scheduling jitter. 0 disables.
     dispatch_slot_max_lateness_ms: float = 10.0
+    # Operational safety margin under every TPS cap (channel and global):
+    # the limiter reserves slots at cap x (1 - margin/100). Absorbs the
+    # send-path jitter that otherwise lets a sliding 1-second window at the
+    # gateway exceed the cap by ~3 % (Phase 2 measurement). The configured
+    # allocations stay the source of truth; this only lowers the effective
+    # rate. 0 disables. Production value needs owner approval.
+    dispatch_tps_safety_margin_pct: float = 4.0
     # A SUBMITTING claim older than this is presumed abandoned (worker crash) and
     # resolved to FAILED_UNCONFIRMED - must exceed the worst-case
     # rate-limit wait + connect + read timeout of one attempt by a wide margin.
