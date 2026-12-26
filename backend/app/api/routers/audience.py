@@ -7,6 +7,7 @@ from app.audience.eligibility import compute_eligibility_preview
 from app.core.db import get_db
 from app.core.deps import require_action
 from app.core.permissions import Action
+from app.models.user import User
 from app.models.bases import BaseVersion
 from app.models.campaigns import CampaignRun
 
@@ -69,13 +70,10 @@ class AudienceMembersPage(BaseModel):
     offset: int
 
 
-@router.get(
-    "/runs/{run_id}/members",
-    response_model=AudienceMembersPage,
-    dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))],
-)
+@router.get("/runs/{run_id}/members", response_model=AudienceMembersPage)
 def list_audience_members(
-    run_id: int, limit: int = 100, offset: int = 0, db: Session = Depends(get_db)
+    run_id: int, limit: int = 100, offset: int = 0, db: Session = Depends(get_db),
+    current_user: User = Depends(require_action(Action.CAMPAIGN_VIEW)),
 ) -> dict:
     """Answers "exactly which customers were selected" - server-side
     paginated (default page size 100, capped at 1000), never rendering
@@ -84,6 +82,9 @@ def list_audience_members(
     if db.get(CampaignRun, run_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "campaign run not found")
     limit = min(limit, 1000)
+    from app.api.routers.messages import _can_view_pii, _msisdn
+
+    pii = _can_view_pii(db, current_user)  # masked unless customer:pii_view
 
     total = db.execute(
         text("SELECT count(*) FROM campaign.audience_members WHERE campaign_run_id = :id"),
@@ -99,7 +100,8 @@ def list_audience_members(
         {"id": run_id, "limit": limit, "offset": offset},
     ).all()
     return {
-        "items": [{"customer_msisdn": r.customer_msisdn, "zone": r.zone, "eligible": r.eligible} for r in rows],
+        "items": [{"customer_msisdn": _msisdn(r.customer_msisdn, pii), "zone": r.zone, "eligible": r.eligible}
+                  for r in rows],
         "total": total,
         "limit": limit,
         "offset": offset,

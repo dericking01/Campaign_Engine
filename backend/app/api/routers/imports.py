@@ -12,7 +12,7 @@ from app.core.db import get_db
 from app.core.deps import require_action
 from app.core.permissions import Action
 from app.models.bases import CampaignBase
-from app.models.imports import Import
+from app.models.imports import Import, ImportProfile
 from app.models.user import User
 from app.services.audit import write_audit_log
 from app.services.outbox import write_event
@@ -96,6 +96,7 @@ def preview_import(import_id: int, db: Session = Depends(get_db)) -> Import:
 def upload_import(
     file: UploadFile,
     import_kind: str = Form("BASE"),
+    import_profile_id: int | None = Form(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_action(Action.IMPORT_CREATE)),
 ) -> Import:
@@ -143,9 +144,13 @@ def upload_import(
             f"An identical file was already imported as import #{existing.id} (status={existing.status})",
         )
 
+    if import_profile_id is not None and db.get(ImportProfile, import_profile_id) is None:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "unknown import profile")
     imp = Import(
         source_type="UPLOAD",
         import_kind=import_kind,
+        import_profile_id=import_profile_id,
         source_path=str(dest_path),
         original_filename=file.filename,
         file_hash=file_hash,
@@ -454,3 +459,75 @@ def retry_staging(
     )
     db.commit()
     return imp
+
+
+# ---------------------------------------------------------------------------
+# Import profiles: reusable column mapping per recurring source format
+# ---------------------------------------------------------------------------
+
+profiles_router = APIRouter(prefix="/import-profiles", tags=["imports"])
+CANONICAL_FIELDS = ("msisdn", "territory", "commercial_region", "gender", "age", "arpu_segment")
+
+
+class ImportProfileIn(BaseModel):
+    name: str
+    delimiter: str = ","
+    encoding: str = "utf-8"
+    by_header: dict[str, str] = {}
+    by_position: dict[str, int] = {}
+
+
+def _profile_out(p: ImportProfile) -> dict:
+    return {"id": p.id, "name": p.name, "delimiter": p.delimiter, "encoding": p.encoding,
+            "by_header": (p.column_mapping or {}).get("by_header", {}),
+            "by_position": (p.column_mapping or {}).get("by_position", {})}
+
+
+def _validate_profile(req: ImportProfileIn) -> dict:
+    if not req.name.strip():
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "name is required")
+    if len(req.delimiter) != 1:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "delimiter must be one character")
+    unknown = (set(req.by_header) | set(req.by_position)) - set(CANONICAL_FIELDS)
+    if unknown:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"unknown field(s) {sorted(unknown)}; allowed {CANONICAL_FIELDS}")
+    by_header = {k: v.strip() for k, v in req.by_header.items() if v and v.strip()}
+    if "msisdn" not in by_header and "msisdn" not in req.by_position:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "the MSISDN column must be mapped")
+    return {"by_header": by_header, "by_position": req.by_position}
+
+
+@profiles_router.get("", dependencies=[Depends(require_action(Action.IMPORT_CREATE))])
+def list_profiles(db: Session = Depends(get_db)) -> list[dict]:
+    return [_profile_out(p) for p in db.query(ImportProfile).order_by(ImportProfile.name).all()]
+
+
+@profiles_router.post("", status_code=status.HTTP_201_CREATED)
+def create_profile(req: ImportProfileIn, db: Session = Depends(get_db),
+                   current_user: User = Depends(require_action(Action.IMPORT_APPROVE))) -> dict:
+    mapping = _validate_profile(req)
+    if db.query(ImportProfile).filter(ImportProfile.name == req.name.strip()).first():
+        raise HTTPException(status.HTTP_409_CONFLICT, "a profile with this name exists")
+    p = ImportProfile(name=req.name.strip(), delimiter=req.delimiter, encoding=req.encoding,
+                      column_mapping=mapping, created_by=current_user.id)
+    db.add(p)
+    db.flush()
+    write_audit_log(db, actor_id=current_user.id, action="import_profile.create", entity_type="import_profile",
+                    entity_id=str(p.id), new_value=_profile_out(p))
+    db.commit()
+    return _profile_out(p)
+
+
+@profiles_router.put("/{profile_id}")
+def update_profile(profile_id: int, req: ImportProfileIn, db: Session = Depends(get_db),
+                   current_user: User = Depends(require_action(Action.IMPORT_APPROVE))) -> dict:
+    p = db.get(ImportProfile, profile_id)
+    if p is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "profile not found")
+    old = _profile_out(p)
+    p.column_mapping = _validate_profile(req)
+    p.name, p.delimiter, p.encoding = req.name.strip(), req.delimiter, req.encoding
+    write_audit_log(db, actor_id=current_user.id, action="import_profile.update", entity_type="import_profile",
+                    entity_id=str(p.id), old_value=old, new_value=_profile_out(p))
+    db.commit()
+    return _profile_out(p)
