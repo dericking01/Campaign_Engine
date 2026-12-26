@@ -1,13 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Megaphone, Plus, Rocket, Users, X } from "lucide-react";
+import { Megaphone, Plus, X } from "lucide-react";
 import { api, ApiError } from "@/services/api";
 import { useAuth } from "@/features/auth/AuthProvider";
+import { CampaignDetailPanel } from "@/features/campaigns/CampaignDetailPanel";
+import { ContentEditor } from "@/features/campaigns/ContentEditor";
 import type {
-  AudienceMembersPage,
   CampaignBaseSummary,
-  CampaignRun,
+  CampaignDetail,
   CampaignSummary,
   ChannelConfigItem,
   DndListSummary,
@@ -33,8 +34,6 @@ import {
 } from "@/components/ui";
 
 const CHANNELS = ["SMS", "IVR", "DOCTOR"] as const;
-const RUN_ACTIVE_STATUSES = ["PENDING", "AUDIENCE_GENERATING"];
-const today = () => new Date().toISOString().slice(0, 10);
 
 export default function CampaignsPage() {
   const { can } = useAuth();
@@ -63,15 +62,11 @@ export default function CampaignsPage() {
   const [priority, setPriority] = useState("100");
   const [senderId, setSenderId] = useState("");
   const [includeStaffNotifications, setIncludeStaffNotifications] = useState(false);
+  const [channelMessages, setChannelMessages] = useState<Record<string, string>>({});
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [showArchived, setShowArchived] = useState(false);
 
   const [selectedCampaign, setSelectedCampaign] = useState<CampaignSummary | null>(null);
-  const [runs, setRuns] = useState<CampaignRun[] | null>(null);
-  const [runDate, setRunDate] = useState(today());
-  const [runMessage, setRunMessage] = useState<{ text: string; tone: "success" | "error" } | null>(null);
-  const [membersRunId, setMembersRunId] = useState<number | null>(null);
-  const [membersPage, setMembersPage] = useState<AudienceMembersPage | null>(null);
-  const [membersOffset, setMembersOffset] = useState(0);
-
   const refreshCampaigns = useCallback(() => {
     api.campaigns().then(setCampaigns).catch(() => setCampaigns([]));
   }, []);
@@ -83,35 +78,6 @@ export default function CampaignsPage() {
     api.dndLists().then(setDndLists).catch(() => setDndLists([]));
     api.channels().then(setChannelConfigs).catch(() => setChannelConfigs([]));
   }, [refreshCampaigns]);
-
-  const refreshRuns = useCallback((campaignId: number) => {
-    api
-      .campaignRuns()
-      .then((all) => setRuns(all.filter((r) => r.campaign_id === campaignId).sort((a, b) => b.run_date.localeCompare(a.run_date))))
-      .catch(() => setRuns([]));
-  }, []);
-
-  useEffect(() => {
-    if (selectedCampaign) refreshRuns(selectedCampaign.id);
-  }, [selectedCampaign, refreshRuns]);
-
-  useEffect(() => {
-    if (!selectedCampaign || !runs) return;
-    if (!runs.some((r) => RUN_ACTIVE_STATUSES.includes(r.status))) return;
-    const interval = setInterval(() => refreshRuns(selectedCampaign.id), 3000);
-    return () => clearInterval(interval);
-  }, [selectedCampaign, runs, refreshRuns]);
-
-  useEffect(() => {
-    if (membersRunId == null) {
-      setMembersPage(null);
-      return;
-    }
-    api
-      .audienceMembers(membersRunId, 100, membersOffset)
-      .then(setMembersPage)
-      .catch(() => setMembersPage(null));
-  }, [membersRunId, membersOffset]);
 
   const totalAllocation = useMemo(
     () => Object.values(zoneAllocations).reduce((sum, v) => sum + (parseFloat(v) || 0), 0),
@@ -156,7 +122,32 @@ export default function CampaignsPage() {
     setPriority("100");
     setSenderId("");
     setIncludeStaffNotifications(false);
+    setChannelMessages({});
+    setEditingId(null);
     setFormMessage(null);
+  }
+
+  function startEdit(c: CampaignDetail) {
+    setEditingId(c.id);
+    setName(c.name);
+    setDescription(c.description ?? "");
+    setChannels(new Set(c.channels));
+    setBaseId(String(c.base_id));
+    setZoneQuotaMode(c.zone_quota_mode);
+    setDailyTarget(c.daily_target ? String(c.daily_target) : "");
+    setZoneAllocations(Object.fromEntries(c.zone_allocations.map((a) => [a.zone_code, String(a.allocation_value)])));
+    setProductExclusionCodes(c.product_exclusion_codes.join(", "));
+    setDndListId(c.dnd_list_id ? String(c.dnd_list_id) : "");
+    setCooldownDays(String(c.cooldown_days));
+    setCooldownCategory(c.cooldown_category ?? "");
+    setMessageTemplate(c.message_template ?? "");
+    setChannelMessages(c.channel_messages ?? {});
+    setPriority(String(c.priority));
+    setSenderId(c.sender_id ?? "");
+    setIncludeStaffNotifications(c.include_staff_notifications);
+    setFormMessage(null);
+    setShowForm(true);
+    window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
   async function onCreateCampaign(e: React.FormEvent) {
@@ -177,7 +168,7 @@ export default function CampaignsPage() {
 
     setSubmitting(true);
     try {
-      const created = await api.createCampaign({
+      const payload = {
         name: name.trim(),
         description: description.trim() || undefined,
         channels: Array.from(channels),
@@ -196,35 +187,29 @@ export default function CampaignsPage() {
         priority: Number(priority) || 100,
         sender_id: senderId.trim() || undefined,
         include_staff_notifications: includeStaffNotifications,
-      });
+        channel_messages: Object.fromEntries(
+          Object.entries(channelMessages).filter(([ch, v]) => channels.has(ch) && v.trim())
+        ),
+      };
+      const created = editingId
+        ? await api.updateCampaign(editingId, payload)
+        : await api.createCampaign(payload);
       resetForm();
       setShowForm(false);
       refreshCampaigns();
       setSelectedCampaign(created);
     } catch (err) {
-      setFormMessage(err instanceof ApiError ? err.message : "Could not create campaign");
+      setFormMessage(err instanceof ApiError ? err.message : "Could not save campaign");
     } finally {
       setSubmitting(false);
     }
   }
 
-  async function onTriggerRun() {
-    if (!selectedCampaign) return;
-    setRunMessage(null);
-    try {
-      await api.createCampaignRun(selectedCampaign.id, runDate);
-      setRunMessage({ text: `Audience generation triggered for ${runDate}.`, tone: "success" });
-      refreshRuns(selectedCampaign.id);
-    } catch (err) {
-      setRunMessage({ text: err instanceof ApiError ? err.message : "Could not trigger run", tone: "error" });
-    }
-  }
-
   function onSelectCampaign(c: CampaignSummary) {
     setSelectedCampaign(selectedCampaign?.id === c.id ? null : c);
-    setMembersRunId(null);
-    setRunMessage(null);
   }
+
+  const visibleCampaigns = (campaigns ?? []).filter((c) => showArchived || !c.archived_at);
 
   return (
     <>
@@ -233,7 +218,7 @@ export default function CampaignsPage() {
         description="Create, configure, and preview campaign audiences before scheduling."
         action={
           can("campaign:create") ? (
-            <Button icon={showForm ? <X /> : <Plus />} onClick={() => setShowForm((v) => !v)}>
+            <Button icon={showForm ? <X /> : <Plus />} onClick={() => { if (showForm) resetForm(); setShowForm((v) => !v); }}>
               {showForm ? "Cancel" : "New Campaign"}
             </Button>
           ) : undefined
@@ -243,8 +228,10 @@ export default function CampaignsPage() {
       {showForm && (
         <Card className="mb-5 animate-slide-up">
           <CardHeader
-            title="New campaign"
-            description="Configure the base, exclusions, and per-zone quotas. Audience generation runs separately once you trigger a run."
+            title={editingId ? "Edit campaign" : "New campaign"}
+            description={editingId
+              ? "Saving a changed configuration returns an approved campaign to pending approval."
+              : "Configure the base, exclusions, quotas and content. The campaign needs approval before any run starts."}
           />
           <form onSubmit={onCreateCampaign} className="space-y-5">
             {formMessage && <Alert tone="error">{formMessage}</Alert>}
@@ -368,13 +355,15 @@ export default function CampaignsPage() {
               />
             </div>
 
+            <ContentEditor
+              channels={Array.from(channels)}
+              template={messageTemplate}
+              setTemplate={setMessageTemplate}
+              channelMessages={channelMessages}
+              setChannelMessages={setChannelMessages}
+              senderId={senderId}
+            />
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-              <Input
-                label="Message template (optional)"
-                value={messageTemplate}
-                onChange={(e) => setMessageTemplate(e.target.value)}
-                className="sm:col-span-2"
-              />
               <Input label="Priority" type="number" value={priority} onChange={(e) => setPriority(e.target.value)} />
             </div>
 
@@ -396,14 +385,17 @@ export default function CampaignsPage() {
             </div>
 
             <div className="flex justify-end border-t border-line pt-5">
-              <Button type="submit" loading={submitting} icon={<Plus />}>
-                Create Campaign
+              <Button type="submit" loading={submitting} icon={<Plus />} data-testid="save-campaign">
+                {editingId ? "Save changes" : "Create Campaign"}
               </Button>
             </div>
           </form>
         </Card>
       )}
 
+      <div className="mb-2 flex justify-end">
+        <Checkbox label="Show archived" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} />
+      </div>
       <Card padded={false}>
         {!campaigns ? (
           <div className="p-6 text-[13.5px] text-ink-muted">Loading...</div>
@@ -420,17 +412,24 @@ export default function CampaignsPage() {
                 <TH>Name</TH>
                 <TH>Channels</TH>
                 <TH>Status</TH>
+                <TH>Approval</TH>
                 <TH>Priority</TH>
                 <TH />
               </TR>
             </THead>
             <TBody>
-              {campaigns.map((c) => (
+              {visibleCampaigns.map((c) => (
                 <TR key={c.id} className={selectedCampaign?.id === c.id ? "bg-brand-50/60" : undefined}>
                   <TD className="font-medium">{c.name}</TD>
                   <TD className="text-ink-muted">{c.channels.join(", ")}</TD>
                   <TD>
-                    <Badge>{c.status}</Badge>
+                    <Badge>{c.archived_at ? "ARCHIVED" : c.status}</Badge>
+                  </TD>
+                  <TD>
+                    <Badge tone={c.approval_status === "APPROVED" ? "success" : c.approval_status === "REJECTED" ? "danger" : "warning"}>
+                      {c.approval_status ?? "—"}
+                    </Badge>
+                    {c.automation_enabled && <Badge tone="brand" className="ml-1">AUTO</Badge>}
                   </TD>
                   <TD>{c.priority}</TD>
                   <TD>
@@ -446,126 +445,15 @@ export default function CampaignsPage() {
       </Card>
 
       {selectedCampaign && (
-        <Card className="mt-5 animate-slide-up">
-          <CardHeader
-            title={selectedCampaign.name}
-            description="Trigger audience generation for a run date, then inspect the resulting members once ready."
-            action={<Badge>{selectedCampaign.status}</Badge>}
-          />
-
-          <div className="mb-5 flex flex-wrap gap-2">
-            <Badge tone="neutral">Sender ID: {selectedCampaign.sender_id || "channel default"}</Badge>
-            {selectedCampaign.include_staff_notifications && (
-              <Badge tone="brand">Staff notifications included</Badge>
-            )}
-          </div>
-
-          <div className="flex flex-col gap-3 border-b border-line pb-5 sm:flex-row sm:items-end">
-            <div className="w-full sm:w-56">
-              <Input label="Run date" type="date" value={runDate} onChange={(e) => setRunDate(e.target.value)} />
-            </div>
-            <Button icon={<Rocket />} onClick={onTriggerRun} disabled={!can("campaign:configure")}>
-              Generate Audience
-            </Button>
-          </div>
-
-          {runMessage && (
-            <Alert tone={runMessage.tone === "success" ? "success" : "error"} className="mt-4">
-              {runMessage.text}
-            </Alert>
-          )}
-
-          <div className="mt-5">
-            {!runs ? (
-              <p className="text-[13.5px] text-ink-muted">Loading runs...</p>
-            ) : runs.length === 0 ? (
-              <EmptyState icon={<Rocket />} title="No runs yet for this campaign" />
-            ) : (
-              <Table>
-                <THead>
-                  <TR>
-                    <TH>Run date</TH>
-                    <TH>Status</TH>
-                    <TH />
-                  </TR>
-                </THead>
-                <TBody>
-                  {runs.map((r) => (
-                    <TR key={r.id}>
-                      <TD className="font-medium">{r.run_date}</TD>
-                      <TD>
-                        <Badge>{r.status}</Badge>
-                      </TD>
-                      <TD>
-                        {r.status === "READY" && (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            icon={<Users />}
-                            onClick={() => {
-                              setMembersRunId(membersRunId === r.id ? null : r.id);
-                              setMembersOffset(0);
-                            }}
-                          >
-                            {membersRunId === r.id ? "Hide Members" : "View Members"}
-                          </Button>
-                        )}
-                      </TD>
-                    </TR>
-                  ))}
-                </TBody>
-              </Table>
-            )}
-          </div>
-
-          {membersRunId != null && membersPage && (
-            <div className="mt-6 border-t border-line pt-6">
-              <p className="mb-3 text-[12.5px] font-semibold uppercase tracking-wide text-ink-faint">
-                Audience members — {membersPage.total.toLocaleString()} total
-              </p>
-              <Table>
-                <THead>
-                  <TR>
-                    <TH>MSISDN</TH>
-                    <TH>Zone</TH>
-                  </TR>
-                </THead>
-                <TBody>
-                  {membersPage.items.map((m) => (
-                    <TR key={m.customer_msisdn}>
-                      <TD className="font-mono text-[13px]">{m.customer_msisdn}</TD>
-                      <TD className="text-ink-muted">{m.zone}</TD>
-                    </TR>
-                  ))}
-                </TBody>
-              </Table>
-              <div className="mt-4 flex items-center justify-between">
-                <span className="text-[12.5px] text-ink-faint">
-                  Showing {membersPage.offset + 1}–{membersPage.offset + membersPage.items.length} of{" "}
-                  {membersPage.total.toLocaleString()}
-                </span>
-                <div className="flex gap-2">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={membersOffset === 0}
-                    onClick={() => setMembersOffset((o) => Math.max(0, o - 100))}
-                  >
-                    Previous
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={membersPage.offset + membersPage.items.length >= membersPage.total}
-                    onClick={() => setMembersOffset((o) => o + 100)}
-                  >
-                    Next
-                  </Button>
-                </div>
-              </div>
-            </div>
-          )}
-        </Card>
+        <CampaignDetailPanel
+          key={selectedCampaign.id}
+          campaignId={selectedCampaign.id}
+          onEdit={startEdit}
+          onChanged={(selectId) => {
+            refreshCampaigns();
+            if (selectId) setSelectedCampaign({ ...selectedCampaign, id: selectId });
+          }}
+        />
       )}
     </>
   );
