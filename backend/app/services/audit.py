@@ -10,7 +10,16 @@ audit row commits atomically with it - same "no separate transaction"
 principle as app.services.outbox.write_event.
 """
 
+import json
+
 from app.models.audit import AuditLog
+
+
+def _json_safe(value: dict | None) -> dict | None:
+    """dates/times/Decimals in config snapshots -> JSON-compatible values."""
+    if value is None:
+        return None
+    return json.loads(json.dumps(value, default=str))
 
 
 def write_audit_log(
@@ -29,8 +38,8 @@ def write_audit_log(
         action=action,
         entity_type=entity_type,
         entity_id=entity_id,
-        old_value=old_value,
-        new_value=new_value,
+        old_value=_json_safe(old_value),
+        new_value=_json_safe(new_value),
         reason=reason,
     )
     db.add(entry)
