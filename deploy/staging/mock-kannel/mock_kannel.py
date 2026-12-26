@@ -40,6 +40,8 @@ Inspection (admin port, header X-Mock-Admin-Token required):
     GET  /admin/messages?to=&limit=   recorded submissions (newest first)
     GET  /admin/otp?to=<msisdn>       latest verification code sent to that recipient
     GET  /admin/stats                 totals per outcome + duplicate (to,text) pairs
+    GET  /admin/otlp?limit=           alert log records received on POST /v1/logs
+                                      (stand-in for the AfyaCall OTel collector)
     POST /admin/reset                 clear records + scenario back to accept
     GET  /healthz                     (no token) liveness
 """
@@ -307,6 +309,9 @@ def _apply_listener_mode(mode: str) -> None:
             _start_sms_listener(p)
 
 
+_otlp: deque = deque(maxlen=2000)
+
+
 class AdminHandler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
@@ -356,10 +361,24 @@ class AdminHandler(BaseHTTPRequestHandler):
             return self._json(200, {**out, "scenario": _state, "latency": _latency, "keepalive": KEEPALIVE})
         if path == "/admin/scenario":
             return self._json(200, _state)
+        if path == "/admin/otlp":
+            with _lock:
+                rows = list(reversed(_otlp))[: int(q.get("limit", 100))]
+            return self._json(200, rows)
         return self._json(404, {"error": "unknown"})
 
     def do_POST(self):  # noqa: N802
         path = urlparse(self.path).path.removeprefix("/__mock-kannel")
+        if path == "/v1/logs":  # mock OTLP/HTTP JSON logs receiver (staging alerts)
+            body = self._body()
+            for rl in body.get("resourceLogs", []):
+                for sl in rl.get("scopeLogs", []):
+                    for rec in sl.get("logRecords", []):
+                        attrs = {a["key"]: a["value"].get("stringValue") for a in rec.get("attributes", [])}
+                        with _lock:
+                            _otlp.append({"ts": time.time(), "severity": rec.get("severityText"),
+                                          "body": rec.get("body", {}).get("stringValue"), **attrs})
+            return self._json(200, {"partialSuccess": {}})
         if not self._authorized():
             return None
         body = self._body()
