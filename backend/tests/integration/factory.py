@@ -35,7 +35,7 @@ def new_base_version(db, base_id: int, members: dict[str, list[str]]) -> int:
 
 def make_campaign(db, base_id: int, quotas: dict[str, int], *, channels=("SMS",), excluded=("AFYACALL_SUBSCRIBER",),
                   cooldown_days: int = 7, category: str | None = None, staff: bool = False,
-                  name: str = "itest-campaign") -> int:
+                  name: str = "itest-campaign", approved: bool = True) -> int:
     cid = db.execute(
         text("""
             INSERT INTO campaign.campaigns (name, channels, base_id, product_exclusion_codes, cooldown_days,
@@ -51,7 +51,20 @@ def make_campaign(db, base_id: int, quotas: dict[str, int], *, channels=("SMS",)
     db.execute(text("INSERT INTO campaign.campaign_zone_allocations (campaign_id, zone_code, allocation_value) "
                     "VALUES (:c, :z, :v)"), [{"c": cid, "z": z, "v": v} for z, v in quotas.items()])
     db.commit()
+    if approved:
+        approve(db, cid)
     return cid
+
+
+def approve(db, campaign_id: int) -> None:
+    """Approves the campaign's current configuration (Phase 3 approval gate)."""
+    from app.models.campaigns import Campaign
+    from app.services.campaign_service import approval_state
+
+    c = db.get(Campaign, campaign_id)
+    c.approval_status = "APPROVED"
+    c.approved_config_hash = approval_state(db, c)["config_hash"]
+    db.commit()
 
 
 def make_run(db, campaign_id: int, day: int = 0, status: str = "PENDING") -> int:
