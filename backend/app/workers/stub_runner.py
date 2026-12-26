@@ -54,13 +54,14 @@ _REAL_WORKER_ENTRYPOINTS = {
 }
 
 
-_next = {"tick": 0.0, "sync": 0.0}
+_next = {"tick": 0.0, "sync": 0.0, "alerts": 0.0}
 
 
 def _automation_step(engine) -> None:
     """worker-rotation also hosts the autonomous scheduler tick
     (app.services.automation_service) and the periodic subscriber
-    projection refresh. Both are idempotent and lock-protected."""
+    projection refresh and the alert evaluator. All are idempotent and
+    lock-protected."""
     now = time.time()
     if now >= _next["tick"]:
         _next["tick"] = now + settings.automation_tick_seconds
@@ -78,6 +79,14 @@ def _automation_step(engine) -> None:
             sync_all(engine)
         except Exception:
             logger.exception("subscription.periodic_sync_crashed")
+    if now >= _next["alerts"]:
+        _next["alerts"] = now + settings.alert_evaluate_seconds
+        try:
+            from app.services.alert_service import run_evaluation
+
+            run_evaluation(engine)
+        except Exception:
+            logger.exception("alerts.evaluation_crashed")
 
 
 def main() -> None:
@@ -128,6 +137,12 @@ def main() -> None:
                 run_and_log(engine, r)
             except Exception:
                 logger.exception("partitions.maintenance_crashed")
+            try:  # disabled until the retention policy is approved: dry-run report only
+                from app.maintenance import retention
+
+                retention.run(engine)
+            except Exception:
+                logger.exception("retention.crashed")
             next_maintenance = time.time() + maintenance_interval
         time.sleep(5)
 

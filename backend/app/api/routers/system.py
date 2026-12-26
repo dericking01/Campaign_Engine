@@ -381,3 +381,22 @@ def automation_executions(limit: int = 100, campaign_id: int | None = None, db: 
         ORDER BY e.created_at DESC, e.id DESC LIMIT :n
     """), {"c": campaign_id, "n": min(max(limit, 1), 1000)}).mappings().all()
     return [dict(r) for r in rows]
+
+
+@router.get("/alerts", dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))])
+def list_alerts(include_resolved: bool = False, limit: int = 100, db: Session = Depends(get_db)) -> list:
+    rows = db.execute(text("""
+        SELECT id, alert_key, severity, summary, detail, first_seen_at, last_seen_at, resolved_at, notified_at,
+               recovery_notified_at
+        FROM campaign.alerts WHERE (:all OR resolved_at IS NULL)
+        ORDER BY resolved_at IS NOT NULL, first_seen_at DESC LIMIT :n
+    """), {"all": include_resolved, "n": min(max(limit, 1), 1000)}).mappings().all()
+    return [dict(r) for r in rows]
+
+
+@router.post("/alerts/evaluate", dependencies=[Depends(require_action(Action.SYSTEM_CONFIGURE))])
+def evaluate_alerts() -> dict:
+    from app.core.db import engine
+    from app.services.alert_service import run_evaluation
+
+    return run_evaluation(engine)
