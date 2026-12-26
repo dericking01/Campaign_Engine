@@ -197,7 +197,7 @@ class DispatchWorker:
                 db, run_id, [r.command["message_id"] for r in recs])}
             runnable = [c for c in cands.values() if c.status == "QUEUED" and c.run_status == "RUNNING"]
             if runnable:
-                stale = elig.projection_freshness(db, list(runnable[0].product_exclusion_codes), cache_seconds=30)
+                stale = elig.projection_freshness(db, list(runnable[0].product_exclusion_codes), cache_seconds=5)
                 if stale:
                     ds.pause_run(db, run_id, actor_id=None, reason=f"auto-paused: {elig.ProjectionStale(stale)}"[:500])
                     logger.error("dispatch.run_auto_paused_projection_stale", campaign_run_id=run_id, stale=stale)
