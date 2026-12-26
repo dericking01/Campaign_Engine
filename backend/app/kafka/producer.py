@@ -25,7 +25,7 @@ import json
 import threading
 from dataclasses import dataclass, field
 
-from confluent_kafka import KafkaError, Producer
+from confluent_kafka import KafkaError, KafkaException, Producer
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
@@ -69,6 +69,21 @@ def get_producer() -> Producer:
         if _producer is None:
             _producer = Producer(producer_config())
         return _producer
+
+
+def _discard_if_fatal(exc: KafkaException, producer: Producer) -> None:
+    """A fatal error (e.g. idempotent OUT_OF_ORDER_SEQUENCE_NUMBER after a
+    broker restart or data loss) leaves the producer permanently unusable:
+    drop the shared instance so the next call builds a fresh one instead of
+    failing every batch forever. Unacknowledged records are retried by the
+    caller (the outbox keeps them unpublished)."""
+    global _producer
+    err = exc.args[0] if exc.args else None
+    if isinstance(err, KafkaError) and err.fatal():
+        with _producer_lock:
+            if _producer is producer:
+                _producer = None
+        logger.error("kafka.producer_fatal_reset", error=str(err))
 
 
 def close_producer(timeout: float = FLUSH_TIMEOUT_S) -> int:
@@ -116,17 +131,21 @@ def produce_batch(records: list[tuple[str, str, dict]], *, producer: Producer | 
 
         return cb
 
-    for idx, (topic, key, payload) in enumerate(records):
-        while True:
-            try:
-                producer.produce(topic, key=key.encode("utf-8"), value=_encode(payload), on_delivery=_on_delivery(idx))
-                break
-            except BufferError:
-                # Local queue full - serve delivery reports to drain it, then retry.
-                producer.poll(0.5)
-        producer.poll(0)
-
-    remaining = producer.flush(FLUSH_TIMEOUT_S)
+    try:
+        for idx, (topic, key, payload) in enumerate(records):
+            while True:
+                try:
+                    producer.produce(topic, key=key.encode("utf-8"), value=_encode(payload),
+                                     on_delivery=_on_delivery(idx))
+                    break
+                except BufferError:
+                    # Local queue full - serve delivery reports to drain it, then retry.
+                    producer.poll(0.5)
+            producer.poll(0)
+        remaining = producer.flush(FLUSH_TIMEOUT_S)
+    except KafkaException as exc:
+        _discard_if_fatal(exc, producer)
+        raise
     if remaining:
         logger.error("kafka.flush_incomplete", remaining=remaining, total=len(records))
     for idx in range(len(records)):
