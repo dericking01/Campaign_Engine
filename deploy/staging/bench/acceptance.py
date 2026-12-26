@@ -245,10 +245,16 @@ def main() -> int:
     rA1, rB1 = run_of(A, 1), run_of(B, 1)
     wait_status(rA1["id"], ("READY",))
     wait_status(rB1["id"], ("READY",))
-    rot = stg.psql(f"select count(*) from campaign.audience_members a1 join campaign.audience_members a0 "
+    # rotation = nobody actually contacted on day 0 is selected again on day 1;
+    # day-0 members that were never sent (e.g. suppressed) may legitimately return
+    rot = stg.psql(f"select count(*) from campaign.audience_members a1 join campaign.messages m0 "
+                   f"on m0.customer_msisdn=a1.customer_msisdn where a1.campaign_run_id={rA1['id']} "
+                   f"and m0.campaign_run_id={rA['id']} and m0.status='SENT' and a1.eligible")
+    unc = stg.psql(f"select count(*) from campaign.audience_members a1 join campaign.audience_members a0 "
                    f"on a0.customer_msisdn=a1.customer_msisdn where a1.campaign_run_id={rA1['id']} "
                    f"and a0.campaign_run_id={rA['id']} and a1.eligible and a0.eligible")
-    check("d1_rotation_new_customers", ok and int(rot[0][0]) == 0, {"repeat_customers": int(rot[0][0])})
+    check("d1_rotation_new_customers", ok and int(rot[0][0]) == 0,
+          {"contacted_repeats": int(rot[0][0]), "uncontacted_returning": int(unc[0][0])})
     stg.set_switch("dispatch_enabled", False)
     time.sleep(3)
     before = mock_stats()["total"]
