@@ -4,7 +4,8 @@ import { Fragment, useCallback, useEffect, useState } from "react";
 import { Activity, PauseCircle, PlayCircle, Rocket, StopCircle } from "lucide-react";
 import { api, ApiError } from "@/services/api";
 import { useAuth } from "@/features/auth/AuthProvider";
-import type { CampaignRun, CampaignSummary, MessageStatusSummary } from "@/types";
+import type { CampaignRun, CampaignSummary } from "@/types";
+import { RunMonitorPanel } from "@/features/runs/RunMonitorPanel";
 import { PageHeader } from "@/components/PageHeader";
 import { Alert, Badge, Button, Card, EmptyState, Table, TBody, TD, TH, THead, TR } from "@/components/ui";
 
@@ -18,7 +19,6 @@ export default function ExecutionMonitorPage() {
   const [campaigns, setCampaigns] = useState<CampaignSummary[]>([]);
   const [runs, setRuns] = useState<CampaignRun[] | null>(null);
   const [expandedRunId, setExpandedRunId] = useState<number | null>(null);
-  const [summaries, setSummaries] = useState<Record<number, MessageStatusSummary>>({});
   const [message, setMessage] = useState<{ text: string; tone: "success" | "error" } | null>(null);
   const [actingOn, setActingOn] = useState<number | null>(null);
 
@@ -50,15 +50,9 @@ export default function ExecutionMonitorPage() {
   }, [refreshRuns]);
 
   useEffect(() => {
-    if (expandedRunId == null) return;
-    const poll = () =>
-      api
-        .messageStatusSummary(expandedRunId)
-        .then((s) => setSummaries((prev) => ({ ...prev, [expandedRunId]: s })));
-    poll();
-    const interval = setInterval(poll, 3000);
-    return () => clearInterval(interval);
-  }, [expandedRunId]);
+    const q = new URLSearchParams(window.location.search).get("run");
+    if (q) setExpandedRunId(Number(q));
+  }, []);
 
   async function act(runId: number, action: RunAction) {
     setActingOn(runId);
@@ -87,7 +81,7 @@ export default function ExecutionMonitorPage() {
     <>
       <PageHeader
         title="Execution Monitor"
-        description="Live campaign run status and per-status message counts, with start/pause/resume/stop controls."
+        description="Live progress, actual throughput and ETA, failure and suppression breakdowns, failed-message review and ambiguous-outcome reconciliation."
       />
 
       {message && (
@@ -123,6 +117,7 @@ export default function ExecutionMonitorPage() {
                     <TD className="text-ink-muted">{r.run_date}</TD>
                     <TD>
                       <Badge>{r.status}</Badge>
+                      {r.status_reason ? <span className="ml-2 text-[12px] text-ink-faint">{r.status_reason}</span> : null}
                     </TD>
                     <TD>
                       <div className="flex justify-end gap-2">
@@ -181,25 +176,7 @@ export default function ExecutionMonitorPage() {
                   {expandedRunId === r.id && (
                     <TR className="hover:bg-transparent">
                       <TD colSpan={4} className="bg-surface-subtle p-4">
-                        {!summaries[r.id] ? (
-                          <p className="text-[13px] text-ink-muted">Loading message counts...</p>
-                        ) : Object.keys(summaries[r.id].counts).length === 0 ? (
-                          <p className="text-[13px] text-ink-muted">No messages queued yet for this run.</p>
-                        ) : (
-                          <div className="flex flex-wrap gap-2">
-                            {Object.entries(summaries[r.id].counts).map(([status, count]) => (
-                              <div
-                                key={status}
-                                className="flex items-center gap-2 rounded-lg border border-line bg-white px-3 py-2"
-                              >
-                                <Badge>{status}</Badge>
-                                <span className="text-[13px] font-semibold text-ink">
-                                  {count.toLocaleString()}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        )}
+                        <RunMonitorPanel runId={r.id} />
                       </TD>
                     </TR>
                   )}
