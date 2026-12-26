@@ -755,3 +755,41 @@ Additive, campaign schema only: claim columns and the new status CHECK
 (0012), rotation membership (0013), and an upgrade back-fill of cooldown and
 rotation history from existing messages (0014).
 
+
+## Revival Phases 3–4 (2026-12-26) — automation, portal operations, reporting
+
+* **Approval gate.** Every run start (manual or scheduled) requires the
+  campaign to be `APPROVED` with an unchanged configuration hash
+  (`campaign_service.campaign_config` → sha256: channels, base, exclusions,
+  DND, cooldown, allocation, content, sender, schedule). Any edit voids the
+  approval and the automation authorisation. One active run per campaign
+  (DB partial unique index).
+* **Master switches** (`campaign.system_settings`, created OFF):
+  `dispatch_enabled` pauses every dispatcher's Kafka assignment (commands
+  wait in Kafka; nothing lost); `automation_enabled` stops the scheduler.
+  Read through a 2 s per-process cache, fail closed.
+* **Scheduler** (`services/automation_service.py`, hosted by
+  worker-rotation, 30 s tick under a session advisory lock): per ACTIVE
+  schedule of an approved + automation-authorised campaign — prepare at
+  `window_start − prepare_minutes_before` (projection refresh, run creation →
+  normal audience generation/rotation), start READY runs in the window,
+  pause at window close, resume (`continue_next_window`) or stop the
+  carry-over at the next window, skip missed days (unless `catch_up_missed`)
+  and overlaps. Every decision is written once to `schedule_executions`;
+  all state is in Postgres, so restarts are safe. Timezone
+  Africa/Dar_es_Salaam. A staging-only clock offset simulates days.
+* **Sync.** worker-rotation refreshes every product in use hourly; the
+  dispatch prefilter additionally checks the live `subscription.subscribers`
+  table for the batch (`DISPATCH_FINAL_SUBSCRIBER_CHECK`).
+* **Reconciliation.** `FAILED_UNCONFIRMED` is resolved only by an explicit
+  decision with evidence (`message_reconciliations`); a resend needs
+  `GATEWAY_CONFIRMED_NOT_SENT`, typed confirmation and a fresh eligibility
+  check. One-click retry is DEAD-only.
+* **Alerts** (`services/alert_service.py`): evaluated by worker-rotation,
+  one open row per key, bounded re-notification, recovery notification,
+  sent as OTLP/HTTP JSON logs to the existing AfyaCall collector
+  (`ALERT_OTLP_LOGS_URL`).
+* **Portal.** Campaign edit/duplicate/archive/approve/schedule, execution
+  monitor (TPS, ETA, breakdowns, reconciliation), real-data dashboard,
+  operations card (switches, alerts, automation log), DND activation,
+  import profiles. MSISDNs are masked without `customer:pii_view`.

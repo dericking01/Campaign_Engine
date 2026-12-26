@@ -1754,3 +1754,28 @@ implemented as defaults that the business must confirm before production.
   disabling the Next image optimiser and blocking `/_next/image` in nginx.
 - **Benchmarks yield to production.** Staging shares the host; a headroom
   guard pauses runs when production containers or the host exceed thresholds.
+
+## Revival Phases 3–4 (2026-12-26)
+
+* **D3-1 Approval binds a configuration hash**, not a status flag: the
+  simplest way to guarantee "an approved campaign cannot be silently
+  changed" across every edit path (campaign, allocations, schedule).
+* **D3-2 Automation is a second, explicit authorisation** given at approval
+  time, plus a master switch. Enabling the scheduler never authorises a
+  campaign.
+* **D3-3 Scheduler state lives only in Postgres** (`schedule_executions`
+  UNIQUE per schedule/date/action): idempotent ticks, no leader election,
+  restart-safe. Hosted in the former stub worker-rotation (no new service).
+* **D3-4 Missed days are skipped by default** and never back-filled.
+* **D3-5 Kill switch pauses the Kafka assignment** rather than dropping or
+  rejecting commands, so turning dispatch back on loses nothing.
+* **D3-6 Freshness cache serves only fresh readings** (≤5 s in the
+  dispatcher); a stale reading is always confirmed from the DB, so a healed
+  projection is seen at once (found by a fault rerun).
+* **D3-7 Alerts reuse the existing OTel collector** (OTLP JSON over httpx):
+  no second monitoring platform, no new SDK.
+* **D3-8 Retention is implemented but disabled**; when enabled it only drops
+  fully published `events` partitions. Message archival waits for an
+  approved archive target.
+* **D3-9 Dependency advisories needing majors** are explicit exceptions
+  (`.github/security-exceptions.md`); CI fails on anything new.

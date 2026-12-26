@@ -106,7 +106,16 @@ guard. Results: `../reports/campaign-engine/PHASE_2_PERFORMANCE_BENCHMARK.md`.
 - Dispatch throughput is CPU-bound at ~85 TPS per process: SMS at 140 TPS
   needs 3 `worker-dispatch-sms` replicas (staging uses `scale: 3`).
 - `FAILED_UNCONFIRMED` messages are never retried automatically — the gateway
-  may have accepted them.
+  may have accepted them. Resolve them in the portal (Execution Monitor →
+  Reconcile) with evidence; DEAD messages can be retried after an
+  eligibility check.
+- **Master switches** (portal → Settings → Operations, audited, both OFF
+  after migration 0015): *customer dispatch* stops every gateway submission
+  within seconds; *automatic scheduling* stops the scheduler. A campaign runs
+  only when approved (any edit voids it); unattended runs additionally need
+  "authorise automation" at approval.
+- Alerts go to the AfyaCall OpenTelemetry collector (`ALERT_OTLP_LOGS_URL`)
+  and are listed on the dashboard.
 - After any **Kafka data loss** (volume deleted/rebuilt): once `kafka-init`
   has recreated the topics, restart **every Kafka client**: `backend-api`
   and all `worker-*` containers. Clients keep state from the destroyed
@@ -116,7 +125,9 @@ guard. Results: `../reports/campaign-engine/PHASE_2_PERFORMANCE_BENCHMARK.md`.
 
 - Partition maintenance runs automatically in `worker-rotation`; manual:
   `docker compose exec worker-rotation python -m app.scripts.maintain_partitions [--dry-run|--check]`.
-- Campaign-schema backup: `deploy/scripts/backup_campaign_schema.sh` (read-only, 0600 output).
+- Campaign-schema backup: `deploy/scripts/backup_campaign_schema.sh` (read-only, 0600 output);
+  `deploy/scripts/backup_and_verify.sh` adds a verified throw-away restore and
+  pruning (daily timer in `deploy/systemd/`, installed only on approval).
 - Secrets: `.env` / `.env.staging` must be mode `0600` and are never committed;
   `backend/.env` holds local-dev placeholders only.
 
