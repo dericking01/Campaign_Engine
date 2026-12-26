@@ -68,30 +68,43 @@ def projection_freshness(db: Session, product_codes: list[str], *, cache_seconds
 
     cache_seconds caches the sync *timestamps*, never the verdict: the age
     is recomputed against the current time on every call, so a cached
-    "fresh" can never outlive the configured maximum age. The cache can only
-    delay noticing a newer successful sync (the fail-closed direction)."""
+    "fresh" can never outlive the configured maximum age; and a cached
+    timestamp that reads stale is re-read from the database before the
+    verdict, so a healed projection is seen immediately."""
     codes = tuple(sorted(set(product_codes or [])))
     if not codes or not settings.eligibility_fail_closed_when_stale:
         return {}
-    last: dict[str, datetime | None] | None = None
     if cache_seconds:
         with _fresh_lock:
             hit = _fresh_cache.get(codes)
-            if hit and time.time() - hit[0] < cache_seconds:
-                last = hit[1]
-    if last is None:
-        rows = db.execute(
-            text("""
-                SELECT p.code, s.last_success_at
-                FROM unnest(CAST(:codes AS text[])) AS p(code)
-                LEFT JOIN campaign.subscription_sync_status s ON s.product_code = p.code
-            """),
-            {"codes": list(codes)},
-        ).all()
-        last = {r.code: r.last_success_at for r in rows}
-        if cache_seconds:
-            with _fresh_lock:
-                _fresh_cache[codes] = (time.time(), last)
+        if hit and time.time() - hit[0] < cache_seconds:
+            stale = _stale_from(hit[1])
+            if not stale:
+                return stale
+            # A cached timestamp that now reads stale is always re-read: a
+            # sync that healed the projection must be seen at once (an
+            # outdated cached timestamp would otherwise re-pause a run that
+            # was just resumed).
+    last = _read_last_success(db, codes)
+    if cache_seconds:
+        with _fresh_lock:
+            _fresh_cache[codes] = (time.time(), last)
+    return _stale_from(last)
+
+
+def _read_last_success(db: Session, codes: tuple) -> dict[str, datetime | None]:
+    rows = db.execute(
+        text("""
+            SELECT p.code, s.last_success_at
+            FROM unnest(CAST(:codes AS text[])) AS p(code)
+            LEFT JOIN campaign.subscription_sync_status s ON s.product_code = p.code
+        """),
+        {"codes": list(codes)},
+    ).all()
+    return {r.code: r.last_success_at for r in rows}
+
+
+def _stale_from(last: dict[str, datetime | None]) -> dict[str, str]:
     now = datetime.now(timezone.utc)
     stale: dict[str, str] = {}
     for code, ts in last.items():
