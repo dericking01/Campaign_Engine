@@ -9,6 +9,7 @@ import { Alert, Badge, Button, Card, CardHeader, EmptyState, Input, Select } fro
 import { BarRow, StackedBarChart } from "@/components/charts/StackedBarChart";
 import { SINGLE_SERIES_HUE, statusColor } from "@/components/charts/palette";
 import { cn } from "@/lib/cn";
+import { CampaignsReportCard } from "@/features/reports/CampaignsReportCard";
 
 function Stat({ label, value, tone }: { label: string; value: string; tone?: string }) {
   return (
@@ -128,6 +129,7 @@ export default function ReportsPage() {
         title="Reports & Analytics"
         description="Campaign, zone, channel and demographic performance; APU/HGU/engagement primitives; subscription attribution — without sending files to an analyst."
       />
+      <CampaignsReportCard />
 
       <Card className="mb-5">
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">

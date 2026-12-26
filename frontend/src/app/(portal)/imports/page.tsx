@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { api, ApiError } from "@/services/api";
 import { useAuth } from "@/features/auth/AuthProvider";
-import type { DropFile, ImportPreview, ImportSummary } from "@/types";
+import type { DropFile, ImportPreview, ImportProfile, ImportSummary } from "@/types";
 import { PageHeader } from "@/components/PageHeader";
 import {
   Alert,
@@ -21,6 +21,7 @@ import {
   CardHeader,
   EmptyState,
   Input,
+  Select,
   Table,
   TBody,
   TD,
@@ -50,6 +51,40 @@ export default function ImportsPage() {
   const [newBaseName, setNewBaseName] = useState("");
   const [dndListName, setDndListName] = useState("");
   const [uploadKind, setUploadKind] = useState<"BASE" | "DND">("BASE");
+  const [profiles, setProfiles] = useState<ImportProfile[]>([]);
+  const [profileId, setProfileId] = useState("");
+  const [basesList, setBasesList] = useState<{ id: number; name: string }[]>([]);
+  const [targetBaseId, setTargetBaseId] = useState("");
+  const [pf, setPf] = useState({ name: "", delimiter: ",", msisdn: "", territory: "" });
+
+  useEffect(() => {
+    api.importProfiles().then(setProfiles).catch(() => setProfiles([]));
+    api.bases().then((b) => setBasesList(b as { id: number; name: string }[])).catch(() => setBasesList([]));
+  }, []);
+
+  async function onSaveProfile() {
+    try {
+      await api.saveImportProfile({ name: pf.name, delimiter: pf.delimiter, encoding: "utf-8",
+        by_header: { msisdn: pf.msisdn, ...(pf.territory ? { territory: pf.territory } : {}) }, by_position: {} });
+      setMessage({ text: `Import profile "${pf.name}" saved.`, tone: "success" });
+      setPf({ name: "", delimiter: ",", msisdn: "", territory: "" });
+      api.importProfiles().then(setProfiles);
+    } catch (err) {
+      setMessage({ text: err instanceof ApiError ? err.message : "Could not save profile", tone: "error" });
+    }
+  }
+
+  async function onRetryCommit() {
+    if (selectedId == null || preview == null) return;
+    try {
+      await api.retryCommit(selectedId, preview.import_kind === "DND" ? { dnd_list_name: dndListName.trim() }
+        : { base_id: Number(targetBaseId) || undefined });
+      setMessage({ text: `Commit of import #${selectedId} retried.`, tone: "success" });
+      refreshImports();
+    } catch (err) {
+      setMessage({ text: err instanceof ApiError ? err.message : "Retry commit failed", tone: "error" });
+    }
+  }
 
   const refreshImports = useCallback(() => {
     api.imports().then((data) => setImports(data as ImportSummary[])).catch(() => setImports([]));
@@ -76,7 +111,7 @@ export default function ImportsPage() {
     setUploading(true);
     setMessage(null);
     try {
-      const result = await api.uploadImport(file, uploadKind);
+      const result = await api.uploadImport(file, uploadKind, profileId ? Number(profileId) : undefined);
       setMessage({
         text: `Upload accepted as import #${result.id} (${uploadKind}) — staging in progress.`,
         tone: "success",
@@ -105,7 +140,7 @@ export default function ImportsPage() {
 
   async function onCreateFromDrop(filename: string) {
     try {
-      const result = await api.createFromDrop(filename, uploadKind);
+      const result = await api.createFromDrop(filename, uploadKind, profileId ? Number(profileId) : undefined);
       setMessage({
         text: `Import #${result.id} (${uploadKind}) created from ${filename} — staging in progress.`,
         tone: "success",
@@ -128,10 +163,10 @@ export default function ImportsPage() {
           tone: "success",
         });
       } else {
-        if (!newBaseName.trim()) return;
-        await api.approveImport(selectedId, { new_base_name: newBaseName.trim() });
+        if (!targetBaseId && !newBaseName.trim()) return;
+        await api.approveImport(selectedId, targetBaseId ? { base_id: Number(targetBaseId) } : { new_base_name: newBaseName.trim() });
         setMessage({
-          text: `Import #${selectedId} approved — committing to base "${newBaseName}".`,
+          text: `Import #${selectedId} approved — committing ${targetBaseId ? "a new version of the existing base" : `to new base "${newBaseName}"`}.`,
           tone: "success",
         });
       }
@@ -199,6 +234,24 @@ export default function ImportsPage() {
               </button>
             ))}
           </div>
+          <div className="mt-4">
+            <Select label="Column mapping" value={profileId} onChange={(e) => setProfileId(e.target.value)}>
+              <option value="">Auto-detect from header (MSISDN, TERRITORY, …)</option>
+              {profiles.map((p) => <option key={p.id} value={p.id}>Profile: {p.name} (msisdn = {p.by_header.msisdn ?? `col ${p.by_position.msisdn}`})</option>)}
+            </Select>
+          </div>
+          {can("import:approve") && (
+            <div className="mt-4 border-t border-line pt-4">
+              <p className="mb-2 text-[12.5px] font-medium text-ink-muted">New import profile (recurring file format)</p>
+              <div className="grid grid-cols-2 gap-2">
+                <Input label="Name" value={pf.name} onChange={(e) => setPf({ ...pf, name: e.target.value })} />
+                <Input label="Delimiter" value={pf.delimiter} maxLength={1} onChange={(e) => setPf({ ...pf, delimiter: e.target.value })} />
+                <Input label="MSISDN column header" value={pf.msisdn} onChange={(e) => setPf({ ...pf, msisdn: e.target.value })} />
+                <Input label="Zone/territory column (optional)" value={pf.territory} onChange={(e) => setPf({ ...pf, territory: e.target.value })} />
+              </div>
+              <Button size="sm" variant="outline" className="mt-2" onClick={onSaveProfile} disabled={!pf.name || !pf.msisdn}>Save profile</Button>
+            </div>
+          )}
         </Card>
 
         <Card>
@@ -432,13 +485,21 @@ export default function ImportsPage() {
             <div className="mt-6 border-t border-line pt-6">
               <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
                 <div className="flex-1">
-                  <Input
-                    label="Approve into base (name)"
-                    value={newBaseName}
-                    onChange={(e) => setNewBaseName(e.target.value)}
-                    placeholder="e.g. National Base 2026-08"
-                  />
+                  <Select label="Target base" value={targetBaseId} onChange={(e) => setTargetBaseId(e.target.value)}>
+                    <option value="">New base…</option>
+                    {basesList.map((b) => <option key={b.id} value={b.id}>Update existing: {b.name}</option>)}
+                  </Select>
                 </div>
+                {!targetBaseId && (
+                  <div className="flex-1">
+                    <Input
+                      label="New base name"
+                      value={newBaseName}
+                      onChange={(e) => setNewBaseName(e.target.value)}
+                      placeholder="e.g. National Base 2026-08"
+                    />
+                  </div>
+                )}
                 <div className="flex gap-2">
                   <Button onClick={onApprove}>Approve &amp; Commit</Button>
                   <Button variant="danger" onClick={onReject}>
@@ -446,6 +507,21 @@ export default function ImportsPage() {
                   </Button>
                 </div>
               </div>
+            </div>
+          )}
+          {can("import:approve") && ["APPROVED", "COMMITTING"].includes(preview.status) && (
+            <div className="mt-6 border-t border-line pt-6">
+              <p className="mb-2 text-[12.5px] text-ink-muted">
+                Commit is in progress or was interrupted. If it does not finish, retry the commit into the same target
+               .
+              </p>
+              {preview.import_kind === "BASE" && (
+                <Select label="Target base" value={targetBaseId} onChange={(e) => setTargetBaseId(e.target.value)}>
+                  <option value="">Select the base it was approved into…</option>
+                  {basesList.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+                </Select>
+              )}
+              <Button size="sm" variant="outline" className="mt-2" onClick={onRetryCommit}>Retry commit</Button>
             </div>
           )}
         </Card>

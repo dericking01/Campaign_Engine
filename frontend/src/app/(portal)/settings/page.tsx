@@ -6,6 +6,7 @@ import { api, ApiError } from "@/services/api";
 import { useAuth } from "@/features/auth/AuthProvider";
 import type { ChannelConfigItem } from "@/types";
 import { ZonesCard } from "@/features/settings/ZonesCard";
+import { OperationsCard } from "@/features/settings/OperationsCard";
 import { PageHeader } from "@/components/PageHeader";
 import {
   Alert,
@@ -84,6 +85,7 @@ export default function SettingsPage() {
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         <ZonesCard canConfigure={can("system:configure")} />
+        <OperationsCard canConfigure={can("system:configure")} />
 
         <Card>
           <CardHeader
