@@ -9,8 +9,18 @@ import type {
   ActionCatalogItem,
   AnalyticsRollup,
   AudienceMembersPage,
+  AlertItem,
   AuditLogEntry,
   CampaignAnalyticsSummary,
+  CampaignDetail,
+  ImportProfile,
+  DashboardSummary,
+  RunReport,
+  ScheduleConfig,
+  ScheduleExecution,
+  SmsInfo,
+  SystemSettings,
+  UnconfirmedItem,
   CampaignRun,
   CampaignSummary,
   ChannelConfigItem,
@@ -65,6 +75,29 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   }
   if (res.status === 204) return undefined as T;
   return res.json() as Promise<T>;
+}
+
+const json = (method: string, body?: unknown): RequestInit => ({
+  method,
+  headers: { "Content-Type": "application/json" },
+  body: body === undefined ? undefined : JSON.stringify(body),
+});
+
+/** Authenticated file download (CSV exports): fetch with the bearer token,
+ * then hand the blob to the browser. */
+export async function downloadFile(path: string, filename: string): Promise<void> {
+  const token = getToken();
+  const res = await fetch(`${API_PREFIX}${path}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new ApiError(res.status, body.detail ?? res.statusText);
+  }
+  const url = URL.createObjectURL(await res.blob());
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 export const api = {
@@ -246,11 +279,12 @@ export const api = {
   resumeRun: (runId: number) => apiFetch<{ detail: string }>(`/campaign-runs/${runId}/resume`, { method: "POST" }),
   stopRun: (runId: number) => apiFetch<{ detail: string }>(`/campaign-runs/${runId}/stop`, { method: "POST" }),
 
-  uploadImport: async (file: File, importKind: "BASE" | "DND" = "BASE"): Promise<ImportSummary> => {
+  uploadImport: async (file: File, importKind: "BASE" | "DND" = "BASE", profileId?: number): Promise<ImportSummary> => {
     const token = getToken();
     const form = new FormData();
     form.append("file", file);
     form.append("import_kind", importKind);
+    if (profileId) form.append("import_profile_id", String(profileId));
     const res = await fetch(`${API_PREFIX}/imports/upload`, {
       method: "POST",
       headers: token ? { Authorization: `Bearer ${token}` } : {},
@@ -265,12 +299,18 @@ export const api = {
 
   scanDropPath: () => apiFetch<DropFile[]>("/imports/drop-path/scan"),
 
-  createFromDrop: (filename: string, importKind: "BASE" | "DND" = "BASE") =>
+  createFromDrop: (filename: string, importKind: "BASE" | "DND" = "BASE", profileId?: number) =>
     apiFetch<ImportSummary>("/imports/drop-path/create", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ filename, import_kind: importKind }),
+      body: JSON.stringify({ filename, import_kind: importKind, import_profile_id: profileId ?? null }),
     }),
+
+  importProfiles: () => apiFetch<ImportProfile[]>("/import-profiles"),
+  saveImportProfile: (p: Omit<ImportProfile, "id">, id?: number) =>
+    apiFetch<ImportProfile>(id ? `/import-profiles/${id}` : "/import-profiles", json(id ? "PUT" : "POST", p)),
+  retryCommit: (id: number, body: { base_id?: number; dnd_list_name?: string }) =>
+    apiFetch<ImportSummary>(`/imports/${id}/retry-commit`, json("POST", body)),
 
   previewImport: (id: number) => apiFetch<ImportPreview>(`/imports/${id}/preview`),
 
@@ -302,6 +342,54 @@ export const api = {
     ),
 
   auditLogs: () => apiFetch<AuditLogEntry[]>("/audit"),
+
+  // --- Phase 3-4 ---
+  campaignDetail: (id: number) => apiFetch<CampaignDetail>(`/campaigns/${id}/detail`),
+  updateCampaign: (id: number, payload: CreateCampaignPayload) =>
+    apiFetch<CampaignSummary>(`/campaigns/${id}`, json("PUT", payload)),
+  duplicateCampaign: (id: number) => apiFetch<CampaignSummary>(`/campaigns/${id}/duplicate`, json("POST")),
+  archiveCampaign: (id: number, archive: boolean) =>
+    apiFetch<CampaignSummary>(`/campaigns/${id}/${archive ? "archive" : "unarchive"}`, json("POST")),
+  approveCampaign: (id: number, note: string, automationEnabled: boolean) =>
+    apiFetch<CampaignSummary>(`/campaigns/${id}/approve`, json("POST", { note, automation_enabled: automationEnabled })),
+  rejectCampaign: (id: number, note: string) =>
+    apiFetch<CampaignSummary>(`/campaigns/${id}/reject`, json("POST", { note })),
+  contentPreview: (body: { channels: string[]; message_template?: string; channel_messages?: Record<string, string>;
+    sender_id?: string }) =>
+    apiFetch<{ channels: Record<string, SmsInfo>; errors: string[] }>("/campaigns/content-preview", json("POST", body)),
+  setSchedule: (id: number, schedule: ScheduleConfig) =>
+    apiFetch<{ schedule: ScheduleConfig; approval_reset: boolean }>(`/campaigns/${id}/schedule`, json("PUT", schedule)),
+  scheduleAction: (id: number, action: "enable" | "disable" | "cancel") =>
+    apiFetch<{ schedule_status: string }>(`/campaigns/${id}/schedule/${action}`, json("POST")),
+  regenerateAudience: (runId: number) =>
+    apiFetch<CampaignRun>(`/campaign-runs/${runId}/regenerate-audience`, json("POST")),
+
+  runReport: (runId: number) => apiFetch<RunReport>(`/reports/runs/${runId}`),
+  runEngagement: (runId: number, days: number) => apiFetch<Record<string, unknown>>(`/reports/runs/${runId}/engagement?days=${days}`),
+  campaignsReport: (days = 30) => apiFetch<Record<string, unknown>[]>(`/reports/campaigns?days=${days}`),
+  campaignRunsReport: (id: number) => apiFetch<Record<string, unknown>[]>(`/reports/campaigns/${id}/runs`),
+  dashboard: () => apiFetch<DashboardSummary>("/dashboard/summary"),
+
+  messages: (runId: number, status: string, limit = 100, offset = 0) =>
+    apiFetch<{ items: { id: number; customer_msisdn: string; channel: string; status: string; attempt_count: number }[];
+      total: number }>(`/messages/runs/${runId}?status_filter=${encodeURIComponent(status)}&limit=${limit}&offset=${offset}`),
+  retryMessage: (messageId: number) => apiFetch<{ detail: string }>(`/messages/${messageId}/retry`, json("POST")),
+  unconfirmed: (runId: number) =>
+    apiFetch<{ items: UnconfirmedItem[]; unreconciled_total: number }>(`/messages/runs/${runId}/unconfirmed`),
+  reconcile: (runId: number, messageId: number, body: { decision: string; evidence: string; reason: string;
+    resend: boolean; confirm?: string }) =>
+    apiFetch<{ status: string }>(`/messages/runs/${runId}/${messageId}/reconcile`, json("POST", body)),
+
+  systemSettings: () => apiFetch<SystemSettings>("/system/settings"),
+  setSwitch: (key: "automation_enabled" | "dispatch_enabled", enabled: boolean, reason: string) =>
+    apiFetch<{ enabled: boolean }>(`/system/settings/${key}`, json("PUT", { enabled, reason })),
+  setClockOffset: (offsetSeconds: number) =>
+    apiFetch<{ automation_clock: string }>("/system/automation/clock-offset", json("PUT", { offset_seconds: offsetSeconds })),
+  automationTick: () => apiFetch<Record<string, unknown>>("/system/automation/tick", json("POST")),
+  automationExecutions: (limit = 100) => apiFetch<ScheduleExecution[]>(`/system/automation/executions?limit=${limit}`),
+  alerts: (includeResolved = false) => apiFetch<AlertItem[]>(`/system/alerts?include_resolved=${includeResolved}`),
+  toggleDndList: (id: number, action: "activate" | "deactivate", reason: string, deactivateOthers = false) =>
+    apiFetch<{ is_active: boolean }>(`/dnd/lists/${id}/${action}`, json("POST", { reason, deactivate_other_versions: deactivateOthers })),
 
   previewEligibility: (baseVersionId: number, excludedProductCodes: string[]) =>
     apiFetch<EligibilityPreview>("/audience/preview", {

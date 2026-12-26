@@ -37,6 +37,9 @@ export interface CampaignSummary {
   priority: number;
   sender_id: string | null;
   include_staff_notifications: boolean;
+  approval_status?: "PENDING_APPROVAL" | "APPROVED" | "REJECTED";
+  automation_enabled?: boolean;
+  archived_at?: string | null;
 }
 
 export interface ZoneAllocationInput {
@@ -60,6 +63,7 @@ export interface CreateCampaignPayload {
   priority: number;
   sender_id?: string;
   include_staff_notifications: boolean;
+  channel_messages?: Record<string, string>;
 }
 
 export interface CampaignRun {
@@ -67,6 +71,7 @@ export interface CampaignRun {
   campaign_id: number;
   run_date: string;
   status: string;
+  status_reason?: string | null;
   started_at: string | null;
   completed_at: string | null;
 }
@@ -299,4 +304,156 @@ export interface ReadyCheck {
   // the backend ever reports an additional status value.
   status: string;
   checks: Record<string, string>;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3-4: approval, schedules, automation, reports, alerts
+// ---------------------------------------------------------------------------
+
+export interface SmsInfo {
+  encoding: "GSM-7" | "UCS-2";
+  characters: number;
+  units: number;
+  segments: number;
+  non_gsm_characters: string[];
+}
+
+export interface ScheduleConfig {
+  id?: number;
+  schedule_type: "ONE_TIME" | "RECURRING";
+  run_date?: string | null;
+  weekdays?: number[] | null;
+  start_date?: string | null;
+  end_date?: string | null;
+  window_start: string;
+  window_end: string;
+  timezone?: string;
+  prepare_minutes_before: number;
+  continue_next_window: boolean;
+  catch_up_missed: boolean;
+  status?: string;
+}
+
+export interface ScheduleExecution {
+  planned_date: string;
+  action: string;
+  campaign_run_id: number | null;
+  detail: string | null;
+  created_at: string;
+  campaign_name?: string;
+  campaign_id?: number;
+}
+
+export interface CampaignDetail extends CampaignSummary {
+  description: string | null;
+  base_id: number;
+  product_exclusion_codes: string[];
+  dnd_list_id: number | null;
+  cooldown_days: number;
+  cooldown_category: string | null;
+  zone_quota_mode: "PERCENT" | "ABSOLUTE";
+  daily_target: number | null;
+  message_template: string | null;
+  channel_messages: Record<string, string>;
+  zone_allocations: ZoneAllocationInput[];
+  approved_by: number | null;
+  approved_at: string | null;
+  approval_note: string | null;
+  approval: { approved: boolean; changed_since_approval: boolean; config_hash: string };
+  active_run_id: number | null;
+  content: Record<string, SmsInfo>;
+  content_errors: string[];
+  schedule: ScheduleConfig | null;
+  next_planned_dates: string[];
+  schedule_executions: ScheduleExecution[];
+}
+
+export type Counts = Record<string, number>;
+
+export interface RunReport {
+  run: {
+    id: number; campaign_id: number; campaign_name: string; run_date: string; status: string;
+    status_reason: string | null; trigger: string; started_at: string | null; completed_at: string | null;
+  };
+  audience: { eligible: number; excluded: number; exclusions: Counts };
+  messages_total: number;
+  messages_terminal: number;
+  messages_remaining: number;
+  progress_pct: number;
+  by_status: Counts;
+  by_channel: Record<string, Counts>;
+  by_zone: Record<string, Counts>;
+  suppression_reasons: Counts;
+  failure_reasons: Counts;
+  gateway_attempts: Counts;
+  reconciliations: Counts;
+  gateway_accepted: number;
+  gateway_acceptance_rate: number | null;
+  ambiguous: number;
+  current_tps_60s: number;
+  eta_seconds: number | null;
+  duration_seconds: number | null;
+  avg_tps: number | null;
+}
+
+export interface UnconfirmedItem {
+  id: number;
+  customer_msisdn: string;
+  channel: string;
+  attempt_count: number;
+  updated_at: string;
+  decision: string | null;
+  reason: string | null;
+  reconciled_at: string | null;
+  attempts: { attempt_number: number; attempted_at: string; outcome: string | null; kannel_port: number | null;
+    http_status: number | null; gateway_response: string | null }[];
+}
+
+export interface AlertItem {
+  id: number;
+  alert_key: string;
+  severity: "WARNING" | "CRITICAL";
+  summary: string;
+  first_seen_at: string;
+  last_seen_at: string;
+  resolved_at?: string | null;
+}
+
+export interface DashboardSummary {
+  automation_clock: string;
+  today: string;
+  switches: { automation_enabled: boolean; dispatch_enabled: boolean };
+  runs_today: { id: number; campaign_id: number; campaign_name: string; status: string; trigger: string;
+    started_at: string | null; completed_at: string | null }[];
+  run_status_counts_30d: Counts;
+  messages_today: Counts;
+  audience_today: number;
+  scheduled: { schedule_id: number; campaign_id: number; campaign_name: string; next_date: string; window: string;
+    authorised: boolean }[];
+  next_execution: DashboardSummary["scheduled"][number] | null;
+  throughput: Record<string, { limit_tps?: number; effective_limit_tps?: number | null;
+    gateway_requests?: { last_1s: number; avg_10s: number; avg_60s: number; max_1s_60s: number } }>;
+  workers: { worker_type: string; host: string | null; age_s: number; healthy: boolean }[];
+  projection_freshness: { product_code: string; age_hours: number | null; fresh: boolean; last_error: string | null }[];
+  outbox: { unpublished: number; oldest_unpublished_age_s: number };
+  open_alerts: AlertItem[];
+  unreconciled_ambiguous_30d: number;
+}
+
+export interface SystemSettings {
+  switches: { automation_enabled: boolean; dispatch_enabled: boolean };
+  environment: string;
+  automation_clock: string;
+  clock_offset_seconds: number;
+  projection_max_age_hours: number;
+  tps_safety_margin_pct: number;
+}
+
+export interface ImportProfile {
+  id: number;
+  name: string;
+  delimiter: string;
+  encoding: string;
+  by_header: Record<string, string>;
+  by_position: Record<string, number>;
 }
