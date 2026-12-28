@@ -82,6 +82,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener(AUTH_EXPIRED_EVENT, onExpired);
   }, [router]);
 
+  const logout = useCallback(() => {
+    void logoutSession(getToken());
+    clearToken();
+    setUser(null);
+    router.push("/login");
+  }, [router]);
+
   // Session activity heartbeat + idle-timeout enforcement. Two jobs, one
   // shared listener set: (1) if there was real activity since the last
   // tick, ping the server so it extends the session (get_current_user
@@ -142,7 +149,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       clearInterval(idleInterval);
       clearInterval(heartbeatInterval);
     };
-  }, [user]);
+  }, [user, logout]);
 
   function staySignedIn() {
     lastActivityAt.current = Date.now();
@@ -163,12 +170,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await refresh();
   }
 
-  function logout() {
-    void logoutSession(getToken());
-    clearToken();
-    setUser(null);
-    router.push("/login");
-  }
 
   function can(action: string) {
     return user?.permissions.includes(action) ?? false;
