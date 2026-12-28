@@ -122,10 +122,13 @@ def _conditions(db: Session) -> dict[str, tuple[str, str, dict]]:
         out["outbox_backlog"] = ("WARNING", f"Outbox backlog: oldest unpublished event {int(float(ob))}s old",
                                  {"oldest_s": float(ob), "_persist": True})
 
-    # Database storage pressure.
-    size_gb = db.execute(text("SELECT pg_database_size(current_database()) / 1e9")).scalar()
+    # Storage pressure of the campaign schema (the database itself is shared
+    # with every AfyaCall domain, so its total size is not ours to alert on).
+    size_gb = db.execute(text("""SELECT COALESCE(sum(pg_total_relation_size(c.oid)), 0) / 1e9
+                                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                                 WHERE n.nspname = 'campaign' AND c.relkind IN ('r', 'm')""")).scalar()
     if size_gb and float(size_gb) > DB_SIZE_WARN_GB:
-        out["db_storage"] = ("WARNING", f"Database size {float(size_gb):.0f} GB above {DB_SIZE_WARN_GB:.0f} GB",
+        out["db_storage"] = ("WARNING", f"Campaign schema {float(size_gb):.0f} GB above {DB_SIZE_WARN_GB:.0f} GB",
                              {"size_gb": float(size_gb)})
     return out
 
