@@ -40,7 +40,6 @@ _SOURCES = {
     "charges": "Successful charges (billing.icg_payments)",
     "engagement_chat": "Chat engagement (chat.incoming_sms_logs)",
     "engagement_doctor": "Doctor usage (subscription.subscription_usages)",
-    "consent": "Consent / DND (customer.customers, customer.blacklists)",
     "attribution": "Attribution", "run_metrics": "Run metrics",
 }
 DEFS = {

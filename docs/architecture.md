@@ -885,7 +885,10 @@ executes it.
   * `subscription.opt_in_logs` / `churn_logs` / `subscription_usages`
   * `billing.icg_payments`
   * `chat.incoming_sms_logs`
-  * consent (`customer.customers.dnd_enabled`, `customer.blacklists`), which becomes a system DND list
+* DND is only the operator-managed `dnd_lists` / `dnd_records`. Product opt-outs and cancellations are
+  churn and never become DND. `customer.customers.dnd_enabled` and `customer.blacklists` are not read:
+  no current AfyaCall service maintains `dnd_enabled`, and a blacklist entry is a subscription block that
+  a self opt-in lifts.
 * Lifecycle stage is derived per plan code.
 * Attribution uses the **last confirmed (CONTACTED) touch** within `attribution_window_days` (default 7).
   Each source event is credited at most once (PK).

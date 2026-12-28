@@ -1,5 +1,5 @@
 """Campaign Intelligence projections: incremental source reads, lifecycle
-stage, consent sync and last-touch attribution with no double counting."""
+stage and last-touch attribution with no double counting."""
 
 import os
 
@@ -70,8 +70,8 @@ def test_refresh_projects_sources_and_attributes_once(db, src):
     stages = dict(db.execute(text("SELECT customer_msisdn || ':' || plan_code, stage "
                                   "FROM campaign.customer_lifecycle_stage")).all())
     assert stages[f"{A}:AC_P01"] == "NEW" and stages[f"{B}:AC_P02"] == "FORMER"
-    assert db.execute(text("SELECT is_active FROM campaign.dnd_records WHERE customer_msisdn = :c"),
-                      {"c": C}).scalar() is True
+    # Churn and external customer flags never become DND.
+    assert db.execute(text("SELECT count(*) FROM campaign.dnd_records")).scalar() == 0
 
     rows = db.execute(text("SELECT outcome_type, customer_msisdn, campaign_run_id, amount_tzs "
                            "FROM campaign.attributed_outcomes ORDER BY 1")).all()
@@ -91,11 +91,25 @@ def test_refresh_projects_sources_and_attributes_once(db, src):
     assert wm and not any(wm.values())
 
 
-def test_consent_revocation_deactivates_system_dnd(db, src):
-    src("INSERT INTO customer.customers (msisdn, dnd_enabled) VALUES (:c, true)", {"c": C})
-    ir.refresh(engine)
-    src("UPDATE customer.customers SET dnd_enabled = false")
-    ir.refresh(engine)
+def test_churn_and_customer_flags_never_become_dnd(db, src):
+    """Product churn, dnd_enabled and blacklists stay out of DND; the
+    operator-managed DND list keeps working unchanged."""
+    lid = db.execute(text("INSERT INTO campaign.dnd_lists (name, version, is_active, effective_from) "
+                          "VALUES ('operator list', 1, true, now()) RETURNING id")).scalar()
+    db.execute(text("INSERT INTO campaign.dnd_records (dnd_list_id, customer_msisdn, is_active) VALUES (:l, :a, true)"),
+               {"l": lid, "a": A})
+    db.commit()
+    src(f"""
+        INSERT INTO subscription.churn_logs (customer_msisdn, churn_type, plan_codes, status, created_at) VALUES
+            (:b, 'SELF', ARRAY['AC_P01'], 'SUCCESS', {EAT_NOW} - interval '1 hour'),
+            (:c, 'MNO', ARRAY['AC_P02'], 'SUCCESS', {EAT_NOW} - interval '1 hour');
+        INSERT INTO customer.customers (msisdn, dnd_enabled) VALUES (:b, true);
+        INSERT INTO customer.blacklists (msisdn, reason, active) VALUES (:c, 'test', true);
+    """, {"b": B, "c": C})
+    out = ir.refresh(engine)
+    assert "failed" not in out.values(), out
     db.rollback()
-    assert db.execute(text("SELECT is_active FROM campaign.dnd_records WHERE customer_msisdn = :c"),
-                      {"c": C}).scalar() is False
+    assert db.execute(text("SELECT count(*) FROM campaign.src_churn")).scalar() == 2
+    rows = db.execute(text("SELECT customer_msisdn, is_active FROM campaign.dnd_records")).all()
+    assert [(r.customer_msisdn, r.is_active) for r in rows] == [(A, True)]
+    assert db.execute(text("SELECT count(*) FROM campaign.dnd_lists")).scalar() == 1

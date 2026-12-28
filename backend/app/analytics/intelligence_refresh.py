@@ -13,7 +13,13 @@ Sources and semantics (verified against production 2026-12-28):
                partial fallback charges); created_at timestamp (EAT); no refunds or
                reversals exist in the source
 - engagement:  chat.incoming_sms_logs (msisdn '+255...' normalised), subscription.subscription_usages
-- consent:     customer.customers.dnd_enabled, customer.blacklists.active -> system DND list
+
+DND stays exclusively the operator-managed lists in campaign.dnd_lists /
+dnd_records. Product opt-outs and cancellations (churn_logs) are ordinary
+churn: they are projected for analytics only and never become DND.
+customer.customers.dnd_enabled and customer.blacklists are not read: no
+current AfyaCall service maintains dnd_enabled, and blacklists is a
+subscription block that a self opt-in lifts (not a marketing-consent record).
 """
 
 from __future__ import annotations
@@ -35,10 +41,8 @@ BACKFILL_DAYS = 35
 TIME_BUDGET_S = 120
 MAX_WINDOW_DAYS = 30
 LATE_DAYS = 3
-SYSTEM_DND_LIST = "AfyaCall customer consent (system: customer.customers / customer.blacklists)"
 _VALID = "'^255[0-9]{9}$'"
 TZ = "Africa/Dar_es_Salaam"
-CONSENT_MAX = 200_000
 
 
 def _wm(c, source: str) -> dict:
@@ -280,38 +284,6 @@ def job_engagement(c) -> int:
     return n + len(rows)
 
 
-def job_consent(c) -> int:
-    """customer.customers.dnd_enabled and active customer.blacklists entries
-    become active records of a system DND list (honoured everywhere DND is)."""
-    _wm(c, "consent")
-    lid = c.execute(text("SELECT id FROM campaign.dnd_lists WHERE name = :n AND version = 1"),
-                    {"n": SYSTEM_DND_LIST}).scalar()
-    if lid is None:
-        lid = c.execute(text("INSERT INTO campaign.dnd_lists (name, version, is_active, effective_from) "
-                             "VALUES (:n, 1, true, now()) RETURNING id"), {"n": SYSTEM_DND_LIST}).scalar()
-    src = [r[0] for r in c.execute(text(f"""
-        SELECT DISTINCT m FROM (
-            SELECT regexp_replace(msisdn, '^\\+', '') AS m FROM customer.customers WHERE dnd_enabled
-            UNION ALL
-            SELECT regexp_replace(msisdn, '^\\+', '') FROM customer.blacklists WHERE active AND removed_at IS NULL
-        ) x WHERE m ~ {_VALID}
-        LIMIT {CONSENT_MAX + 1}"""))]
-    if len(src) > CONSENT_MAX:  # never deactivate from a truncated read
-        raise RuntimeError(f"consent source exceeds {CONSENT_MAX} rows; sync needs paging")
-    c.execute(text("""
-        INSERT INTO campaign.dnd_records (dnd_list_id, customer_msisdn, is_active)
-        SELECT :l, m, true FROM unnest(CAST(:ms AS text[])) AS m
-        ON CONFLICT (dnd_list_id, customer_msisdn) DO UPDATE SET is_active = true
-    """), {"l": lid, "ms": src})
-    c.execute(text("""UPDATE campaign.dnd_records SET is_active = false
-                      WHERE dnd_list_id = :l AND is_active AND NOT (customer_msisdn = ANY(CAST(:ms AS text[])))"""),
-              {"l": lid, "ms": src})
-    _save(c, "consent", rows=0)
-    c.execute(text("UPDATE campaign.analytics_watermarks SET rows_total = :n WHERE source = 'consent'"),
-              {"n": len(src)})
-    return len(src)
-
-
 def window_days(c) -> int:
     v = c.execute(text("SELECT value FROM campaign.system_settings WHERE key = 'attribution_window_days'")).scalar()
     try:
@@ -447,7 +419,7 @@ def refresh_run_metrics(c, rid: int) -> None:
     """), {"rid": rid})
 
 
-JOBS = [("consent", job_consent), ("activations", job_activations), ("churn", job_churn),
+JOBS = [("activations", job_activations), ("churn", job_churn),
         ("charges", job_charges), ("charges_late", job_charges_late), ("engagement", job_engagement),
         ("attribution", job_attribution), ("run_metrics", job_run_metrics)]
 _REPEATABLE = {"activations", "churn", "charges", "engagement"}

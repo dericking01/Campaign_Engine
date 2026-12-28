@@ -8,7 +8,7 @@ Sources (verified 2026-12-28, see docs/architecture.md "Campaign Intelligence"):
 - churn        subscription.churn_logs (status SUCCESS, unnest plan_codes), cursor id
 - charges      billing.icg_payments (status SUCCESS; amount = whole TZS), per day partition + id
 - engagement   chat.incoming_sms_logs (+255 normalised), cursor id; subscription.subscription_usages
-- consent      customer.customers.dnd_enabled / customer.blacklists -> a system DND list
+(DND is never derived from these sources; see 0019.)
 
 Attribution (last confirmed touch): an outcome event is attributed to the
 customer's most recent gateway-ACCEPTED campaign contact (frequency ledger
