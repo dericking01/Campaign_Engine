@@ -12,6 +12,11 @@ export function focusableIn(root: HTMLElement): HTMLElement[] {
   );
 }
 
+// Active traps, innermost last: only the topmost overlay handles Tab, so a
+// confirm dialog opened from a drawer keeps focus.
+const trapStack: number[] = [];
+let trapSeq = 0;
+
 /** Keeps Tab / Shift+Tab inside `ref` while active, moves focus in on open
  * (first [data-autofocus] element, else the first focusable, else the
  * container) and restores it to the previously focused element on close. */
@@ -24,9 +29,11 @@ export function useFocusTrap(ref: React.RefObject<HTMLElement>, active: boolean)
       root.querySelector<HTMLElement>("[data-autofocus]") ?? focusableIn(root)[0] ?? root;
     // Defer so the element is laid out (animations, portals).
     const raf = requestAnimationFrame(() => initial.focus({ preventScroll: true }));
+    const trapId = ++trapSeq;
+    trapStack.push(trapId);
 
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key !== "Tab") return;
+      if (e.key !== "Tab" || trapStack[trapStack.length - 1] !== trapId) return;
       const items = focusableIn(root);
       if (items.length === 0) {
         e.preventDefault();
@@ -48,6 +55,8 @@ export function useFocusTrap(ref: React.RefObject<HTMLElement>, active: boolean)
     return () => {
       cancelAnimationFrame(raf);
       document.removeEventListener("keydown", onKeyDown);
+      const i = trapStack.indexOf(trapId);
+      if (i >= 0) trapStack.splice(i, 1);
       if (previouslyFocused && document.contains(previouslyFocused)) previouslyFocused.focus({ preventScroll: true });
     };
   }, [active, ref]);
