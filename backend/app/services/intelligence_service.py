@@ -474,7 +474,15 @@ def churn(db: Session, f: Filters) -> dict:
     period's runs. Never causal: compare against an A/B holdout for that."""
     p = {**f.params(), "w": ir.window_days(db)}
     db.execute(text("SET LOCAL statement_timeout = '60s'"))
-    cte = _churn_cte(f)
+    full = _churn_cte(f)
+    # Evaluate the cohort once per request (transaction-scoped temp tables).
+    for t in ("sent", "cohort", "churned"):
+        db.execute(text(f"DROP TABLE IF EXISTS pg_temp._ci_{t}"))
+        db.execute(text(f"CREATE TEMP TABLE _ci_{t} ON COMMIT DROP AS {full} SELECT * FROM {t}"
+                        if t != "churned" else
+                        f"CREATE TEMP TABLE _ci_{t} ON COMMIT DROP AS {full.replace('JOIN cohort co', 'JOIN _ci_cohort co')} "
+                        f"SELECT * FROM {t}"), p)
+    cte = "WITH sent AS (SELECT * FROM _ci_sent), cohort AS (SELECT * FROM _ci_cohort), churned AS (SELECT * FROM _ci_churned) "
     head = db.execute(text(cte + """
         SELECT (SELECT count(DISTINCT msisdn) FROM cohort) AS subscribers,
                (SELECT count(DISTINCT msisdn) FROM churned) AS churned,
