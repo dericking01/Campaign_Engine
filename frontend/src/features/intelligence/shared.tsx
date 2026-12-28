@@ -143,3 +143,28 @@ export function ExportButton({
 
 /** "—" for null; the raw number otherwise. */
 export const num = (v: unknown): number | null => (typeof v === "number" && !Number.isNaN(v) ? v : null);
+
+const SEND_TERMS: [string, string][] = [
+  ["Sent", "Accepted by the SMS gateway. It never means delivered or read: delivery reports are disabled at the SMSC."],
+  ["Failed", "Definitively rejected; not a contact."],
+  ["Failed (unconfirmed)", "Outcome unknown until reconciled; reserved against the frequency cap, never attributed."],
+  ["Suppressed", "Never sent (DND, subscription, cooldown or frequency cap)."],
+  ["Attribution", "Starts at the send; outcomes within the window are credited to the latest sent contact. No reply is needed."],
+];
+
+/** Short definitions of the send terminology (no delivery reports exist). */
+export function SendDefinitions() {
+  return (
+    <dl
+      className="grid grid-cols-1 gap-x-6 gap-y-2 rounded-xl border border-line bg-surface-subtle/70 px-4 py-3 text-[12.5px] sm:grid-cols-2"
+      data-testid="send-definitions"
+    >
+      {SEND_TERMS.map(([t, d]) => (
+        <div key={t}>
+          <dt className="font-semibold text-ink">{t}</dt>
+          <dd className="text-ink-muted">{d}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}

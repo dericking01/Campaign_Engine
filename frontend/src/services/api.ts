@@ -50,6 +50,7 @@ import type {
   FrequencySummary,
   IntelCampaignDetail,
   IntelCampaigns,
+  IntelChurn,
   IntelExperiment,
   IntelFilters,
   IntelGroupBy,
@@ -486,6 +487,7 @@ export const api = {
     apiFetch<IntelMessages>(`/intelligence/messages${qs({ ...f, group_by: groupBy })}`),
   intelExperiment: (campaignId: number, f: IntelFilters) =>
     apiFetch<IntelExperiment>(`/intelligence/experiments/${campaignId}${qs({ ...f })}`),
+  intelChurn: (f: IntelFilters) => apiFetch<IntelChurn>(`/intelligence/churn${qs({ ...f })}`),
   /** CSV export of any intelligence list endpoint (format=csv). */
   intelExport: (path: string, f: Record<string, string | number | undefined>, filename: string) =>
     downloadFile(`${path}${qs({ ...f, format: "csv" })}`, filename),

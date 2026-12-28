@@ -806,6 +806,8 @@ export type IntelTrendPoint = { date: string } & Record<string, number | null | 
 
 export interface IntelOverview {
   meta: IntelMeta;
+  /** Consequential metrics for the executive view (fixed order). */
+  executive: IntelMetric[];
   metrics: IntelMetric[];
   trend: IntelTrendPoint[];
 }
@@ -835,6 +837,10 @@ export interface IntelCampaignRow {
   /** fraction */
   conversion_rate: number | null;
   revenue_per_contact: number | null;
+  subscribers_contacted: number | null;
+  churned_subscribers: number | null;
+  /** fraction */
+  churn_rate: number | null;
 }
 
 export interface IntelCampaigns {
@@ -871,10 +877,34 @@ export interface IntelBreakdownRow {
   [k: string]: unknown;
 }
 
+export interface IntelCampaignMessage {
+  variant_key: string | null;
+  channel: string | null;
+  body: string | null;
+  template: string | null;
+  is_control?: boolean;
+  weight?: number;
+  series_step?: number | null;
+}
+
 export interface IntelCampaignDetail {
   meta: IntelMeta;
-  campaign: { id: number; name: string; campaign_type?: CampaignType | null; intent?: CampaignIntent | null; [k: string]: unknown };
+  campaign: {
+    id: number;
+    name: string;
+    campaign_type?: CampaignType | null;
+    intent?: CampaignIntent | null;
+    description?: string | null;
+    subscriber_policy?: string | null;
+    base_name?: string | null;
+    channels: string[];
+    product_codes: string[];
+    messages: IntelCampaignMessage[];
+    [k: string]: unknown;
+  };
   metrics: IntelMetric[];
+  executive: IntelMetric[];
+  churn: IntelChurn;
   runs: IntelCampaignRunRow[];
   by_zone: IntelBreakdownRow[];
   by_variant: IntelBreakdownRow[];
@@ -918,4 +948,39 @@ export interface IntelExperiment {
   }[];
   conclusion: "INSUFFICIENT_DATA" | "NO_SIGNIFICANT_DIFFERENCE" | "SIGNIFICANT";
   note: string | null;
+}
+
+export interface IntelChurnRow {
+  key: string;
+  label: string;
+  /** distinct churned subscribers */
+  churned: number;
+  /** churn events (plan level) */
+  events: number;
+  /** contacted subscribers in the group; null when no valid denominator */
+  subscribers: number | null;
+  /** fraction */
+  churn_rate: number | null;
+  low_sample: boolean;
+  note?: string;
+}
+
+export interface IntelChurn {
+  meta: IntelMeta;
+  window_days: number;
+  subscribers_contacted: number;
+  contacted_customers: number;
+  churned_subscribers: number;
+  churn_rate: number | null;
+  churn_events: number;
+  customer_level_churned: number;
+  horizons: { days: number; churned: number; churn_rate: number | null }[];
+  by_day: { day: number; churned: number }[];
+  by_type: IntelChurnRow[];
+  by_product: IntelChurnRow[];
+  by_variant: IntelChurnRow[];
+  by_template: IntelChurnRow[];
+  by_zone: IntelChurnRow[];
+  movement: { activations: number; reactivations: number; churn_events: number; net: number };
+  definitions: Record<string, string>;
 }

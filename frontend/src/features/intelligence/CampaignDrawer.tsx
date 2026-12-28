@@ -7,16 +7,38 @@ import { useResource } from "@/lib/hooks";
 import { fmtDate, fmtDuration, fmtNumber, fmtPct, fmtTzs, humanize } from "@/lib/format";
 import { Badge, Drawer, ErrorState, Skeleton, SkeletonTiles, Table, TBody, TD, TH, THead, TR } from "@/components/ui";
 import type { IntelBreakdownRow, IntelFilters } from "@/types";
-import { MetaBar, MetricGrid, num } from "./shared";
-import { TrendChart } from "./TrendChart";
+import { ColumnChart } from "@/components/charts/ColumnChart";
+import { MetaBar, MetricGrid, SendDefinitions, num } from "./shared";
+import { ChurnView } from "./ChurnView";
+
+function Fact({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div>
+      <dt className="text-[11.5px] font-medium uppercase tracking-wide text-ink-faint">{label}</dt>
+      <dd className="mt-0.5 text-[13px] text-ink">{children}</dd>
+    </div>
+  );
+}
+
+function Section({ title, children, open = false }: { title: string; children: React.ReactNode; open?: boolean }) {
+  return (
+    <details open={open} className="group rounded-2xl border border-line">
+      <summary className="focus-ring flex cursor-pointer list-none items-center justify-between rounded-2xl px-4 py-3 text-[13.5px] font-semibold text-ink hover:bg-surface-subtle">
+        {title}
+        <span aria-hidden="true" className="text-ink-faint transition group-open:rotate-90">›</span>
+      </summary>
+      <div className="space-y-4 border-t border-line p-4">{children}</div>
+    </details>
+  );
+}
 
 const BREAKDOWN_FIELDS: { key: string; label: string; fmt: (v: number | null) => string }[] = [
   { key: "contacted", label: "Contacted", fmt: (v) => fmtNumber(v) },
-  { key: "activations", label: "Activations", fmt: (v) => fmtNumber(v) },
+  { key: "activations", label: "New subs", fmt: (v) => fmtNumber(v) },
   { key: "conversion_rate", label: "Conversion", fmt: (v) => fmtPct(v, 2) },
   { key: "engaged", label: "Engaged", fmt: (v) => fmtNumber(v) },
   { key: "revenue_tzs", label: "Revenue", fmt: (v) => fmtTzs(v) },
-  { key: "opt_outs", label: "Opt-outs", fmt: (v) => fmtNumber(v) },
+  { key: "opt_outs", label: "Churned", fmt: (v) => fmtNumber(v) },
 ];
 
 function rowLabel(r: IntelBreakdownRow): string {
@@ -111,8 +133,63 @@ export function CampaignDrawer({
       ) : (
         <div className="space-y-6">
           <MetaBar meta={d.meta} />
-          {d.metrics.length > 0 && <MetricGrid metrics={d.metrics} />}
+          <dl className="grid grid-cols-2 gap-4 rounded-2xl border border-line p-4 md:grid-cols-4" data-testid="intel-campaign-facts">
+            <Fact label="Goal">{humanize(d.campaign.intent)}{d.campaign.description ? ` · ${d.campaign.description}` : ""}</Fact>
+            <Fact label="Audience">
+              {d.campaign.base_name ?? "—"}
+              {d.campaign.subscriber_policy ? ` · ${humanize(d.campaign.subscriber_policy)}` : ""}
+            </Fact>
+            <Fact label="Products">{d.campaign.product_codes.join(", ") || "—"}</Fact>
+            <Fact label="Channels">{d.campaign.channels.join(", ") || "—"}</Fact>
+          </dl>
 
+          <section>
+            <h3 className="mb-2 text-[13.5px] font-semibold text-ink">Message</h3>
+            {d.campaign.messages.length === 0 ? (
+              <p className="text-[13px] text-ink-muted">No message text recorded.</p>
+            ) : (
+              <div className="space-y-2">
+                {d.campaign.messages.map((m, i) => (
+                  <div key={i} className="rounded-xl border border-line bg-surface-subtle px-4 py-3">
+                    <div className="mb-1 flex flex-wrap gap-1.5">
+                      {m.variant_key && <Badge tone={m.is_control ? "neutral" : "info"}>{m.variant_key}{m.is_control ? " (control)" : ""}</Badge>}
+                      {m.channel && <Badge tone="neutral">{m.channel}</Badge>}
+                      {m.template && <Badge tone="neutral">{m.template}</Badge>}
+                    </div>
+                    <p className="whitespace-pre-wrap text-[13px] text-ink">{m.body ?? <span className="text-ink-faint">No body (holdout or channel without text)</span>}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {d.executive.length > 0 && (
+            <MetricGrid metrics={d.executive.filter((m) => m.key !== "active_campaigns" && m.key !== "frequency_excluded")} />
+          )}
+
+          <section className="rounded-2xl border border-line p-4">
+            <h3 className="mb-3 text-[13.5px] font-semibold text-ink">Subscriber movement</h3>
+            <ColumnChart
+              data={d.trend.map((p) => ({ date: p.date, activations: num(p.activations), churn: num(p.churn) }))}
+              xKey="date"
+              series={[
+                { key: "activations", label: "New subscriptions" },
+                { key: "churn", label: "Post-campaign churn" },
+              ]}
+              formatX={(x) => fmtDate(x).slice(0, 6)}
+              formatY={(v) => fmtNumber(v)}
+              ariaLabel="Attributed new subscriptions and churn by day"
+              height={200}
+            />
+          </section>
+
+          <Section title="Subscription & churn">
+            <ChurnView data={d.churn} compact />
+          </Section>
+
+          <Section title="Dispatch & technical">
+          {d.metrics.length > 0 && <MetricGrid metrics={d.metrics.filter((m) => ["runs", "eligible", "contacted", "messages_sent", "accepted_rate", "suppressed", "frequency_excluded"].includes(m.key))} />}
+          <SendDefinitions />
           <section>
             <h3 className="mb-2 text-[13.5px] font-semibold text-ink">Runs</h3>
             {d.runs.length === 0 ? (
@@ -172,14 +249,14 @@ export function CampaignDrawer({
             )}
           </section>
 
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-            <Breakdown title="By zone" rows={d.by_zone} empty="No zone breakdown available." />
-            <Breakdown title="By variant" rows={d.by_variant} empty="Single-variant campaign or no variant data." />
-          </div>
+          </Section>
 
-          <section className="rounded-2xl border border-line p-4">
-            <TrendChart trend={d.trend} metrics={d.metrics} title="Campaign trend" />
-          </section>
+          <Section title="Messages, variants & zones">
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+              <Breakdown title="By zone" rows={d.by_zone} empty="No zone breakdown available." />
+              <Breakdown title="By variant" rows={d.by_variant} empty="Single-variant campaign or no variant data." />
+            </div>
+          </Section>
         </div>
       )}
     </Drawer>

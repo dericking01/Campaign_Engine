@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { FlaskConical, LayoutGrid, Megaphone, MessageSquareText } from "lucide-react";
+import { Coins, FlaskConical, LayoutGrid, Megaphone, MessageSquareText, Server, UserMinus } from "lucide-react";
 import { api } from "@/services/api";
 import { useResource } from "@/lib/hooks";
 import { PageHeader } from "@/components/PageHeader";
@@ -13,9 +13,12 @@ import { CampaignsTab } from "@/features/intelligence/CampaignsTab";
 import { CampaignDrawer } from "@/features/intelligence/CampaignDrawer";
 import { MessagesTab } from "@/features/intelligence/MessagesTab";
 import { ExperimentsTab } from "@/features/intelligence/ExperimentsTab";
+import { ChurnTab } from "@/features/intelligence/ChurnTab";
+import { RevenueTab } from "@/features/intelligence/RevenueTab";
+import { DispatchTab } from "@/features/intelligence/DispatchTab";
 
-type Tab = "overview" | "campaigns" | "messages" | "experiments";
-const TABS: Tab[] = ["overview", "campaigns", "messages", "experiments"];
+type Tab = "overview" | "campaigns" | "messages" | "churn" | "revenue" | "experiments" | "dispatch";
+const TABS: Tab[] = ["overview", "campaigns", "messages", "churn", "revenue", "experiments", "dispatch"];
 
 export default function IntelligencePage() {
   const [tab, setTab] = useState<Tab>("overview");
@@ -56,7 +59,7 @@ export default function IntelligencePage() {
       <PageHeader
         eyebrow="Analytics"
         title="Campaign Intelligence"
-        description="Outcomes attributed to campaigns from verified data: reach, conversion, engagement, revenue and opt-outs. Metrics that cannot be computed are shown as not available, never as zero."
+        description="What campaigns achieved, from verified data: messages sent, new subscriptions, paying customers, revenue and post-campaign churn. Attribution starts at the send. Metrics that cannot be computed are shown as not available, never as zero."
       />
       <div className="space-y-5">
         <FilterBar value={filters} onChange={setFilters} campaigns={campaigns.data ?? []} zones={zones.data ?? []} />
@@ -68,15 +71,21 @@ export default function IntelligencePage() {
           items={[
             { key: "overview", label: "Overview", icon: <LayoutGrid /> },
             { key: "campaigns", label: "Campaigns", icon: <Megaphone /> },
-            { key: "messages", label: "Messages", icon: <MessageSquareText /> },
-            { key: "experiments", label: "Experiments", icon: <FlaskConical /> },
+            { key: "messages", label: "Messages & zones", icon: <MessageSquareText /> },
+            { key: "churn", label: "Subscription & churn", icon: <UserMinus /> },
+            { key: "revenue", label: "Billing & revenue", icon: <Coins /> },
+            { key: "experiments", label: "A/B experiments", icon: <FlaskConical /> },
+            { key: "dispatch", label: "Dispatch & technical", icon: <Server /> },
           ]}
         />
         <TabPanel idBase={idBase} tabKey={tab}>
           {tab === "overview" && <OverviewTab filters={filters} />}
           {tab === "campaigns" && <CampaignsTab filters={filters} onOpen={openCampaign} />}
           {tab === "messages" && <MessagesTab filters={filters} />}
+          {tab === "churn" && <ChurnTab filters={filters} />}
+          {tab === "revenue" && <RevenueTab filters={filters} />}
           {tab === "experiments" && <ExperimentsTab filters={filters} campaigns={campaigns.data ?? []} />}
+          {tab === "dispatch" && <DispatchTab filters={filters} />}
         </TabPanel>
       </div>
       <CampaignDrawer campaignId={drill} filters={filters} onClose={closeDrill} />
