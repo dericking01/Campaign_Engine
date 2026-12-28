@@ -225,8 +225,9 @@ def job_charges_late(c) -> int:
 def job_engagement(c) -> int:
     wm = _wm(c, "engagement_chat")
     if not wm["last_id"]:
-        start = c.execute(text("SELECT min(id) FROM chat.incoming_sms_logs WHERE created_at >= :s"),
-                          {"s": _since()}).scalar()
+        # Ordered by the indexed created_at (min(id) scans the primary key: ~9 s in production).
+        start = c.execute(text("SELECT id FROM chat.incoming_sms_logs WHERE created_at >= :s "
+                               "ORDER BY created_at LIMIT 1"), {"s": _since()}).scalar()
         last = (start or 1) - 1
     else:
         last = wm["last_id"]
