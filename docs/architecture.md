@@ -793,3 +793,37 @@ rotation history from existing messages (0014).
   monitor (TPS, ETA, breakdowns, reconciliation), real-data dashboard,
   operations card (switches, alerts, automation log), DND activation,
   import profiles. MSISDNs are masked without `customer:pii_view`.
+
+## Mandatory campaign hours (Phase 5 completion)
+
+Customer campaign dispatch is permitted only **08:00 ≤ time < 18:30 Africa/Dar_es_Salaam**, every day
+(`app/services/campaign_hours.py`; code constants, no setting or switch widens them).
+
+* **Dispatch workers** (SMS, IVR and Doctor) treat closed hours like the kill switch: they pause their Kafka
+  assignment, so commands wait and nothing is skipped. Each record is checked again after the rate-limiter
+  wait and immediately before the gateway request. Retries, authorised resends, stranded-message recovery
+  and replays all re-enter through the dispatchers, so they are covered too.
+* **Run start/resume** (manual or scheduled) is refused outside hours (409). **Schedules** must lie inside
+  the hours (400). **At 18:30** the worker-rotation tick pauses every RUNNING run, keeping queued messages,
+  audience reservations and rotation progress. Scheduled runs follow their continuation policy; manual
+  runs are resumed by an operator inside the next window.
+* **Fails closed** if the time cannot be established. Audience preparation, imports, analytics,
+  subscription sync and monitoring are unaffected, as are OTP and welcome SMS (they do not use the
+  dispatchers).
+* A request that started before 18:30 completes and records its real outcome. Messages Kannel accepted
+  before closing may still be delivered by the SMSC after 18:30.
+
+## Operational e-mail alerts
+
+`deploy/monitoring/campaign_monitor.py` runs from cron every 2 minutes (`/etc/cron.d/campaign-engine-monitor`,
+with `flock`) and e-mails `dericking01@afyacall.co.tz` through the existing AfyaCall alert mailer
+(`/root/cronjob/emails/.env`; credentials are read at run time and never copied).
+
+* **Sources:** the engine's own evaluation (`app.scripts.alert_snapshot`), plus host checks for API health,
+  Kafka, Kannel and whether the evaluation itself can run.
+* **Persistence and immediacy:** ordinary incidents must hold for 2 consecutive runs. TPS-ceiling and
+  outside-hours violations are sent at once.
+* **Deduplication:** one consolidated e-mail per new incident set, no repeats unless severity escalates,
+  and one recovery e-mail after 2 clear runs.
+* **State and logs:** state is kept in `/var/lib/campaign-engine-monitor/state.json`. The log
+  (`/var/log/campaign-engine-monitor.log`) is capped at 1 MB with one rotation.
