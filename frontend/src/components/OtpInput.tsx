@@ -89,6 +89,8 @@ export function OtpInput({
           }}
           type="text"
           inputMode="text"
+          aria-label={`Verification code character ${i + 1} of ${LENGTH}`}
+          autoComplete={i === 0 ? "one-time-code" : "off"}
           maxLength={1}
           value={val}
           disabled={disabled}
@@ -97,9 +99,9 @@ export function OtpInput({
           onKeyDown={(e) => handleKeyDown(i, e)}
           onPaste={handlePaste}
           className={cn(
-            "h-14 w-12 rounded-lg border border-line-strong bg-white text-center text-[22px] font-semibold text-ink",
-            "transition-all duration-150 ease-out",
-            "focus:outline-none focus:border-brand-400 focus:ring-4 focus:ring-brand-300/20",
+            "h-14 w-12 rounded-xl border border-line-strong bg-surface text-center text-[22px] font-semibold text-ink shadow-soft",
+            "transition-[border-color,box-shadow] duration-150 ease-out",
+            "focus:outline-none focus:border-focus focus:ring-[3px] focus:ring-focus/25",
             disabled && "cursor-not-allowed bg-surface-sunken text-ink-faint"
           )}
         />

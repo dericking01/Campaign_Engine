@@ -1,22 +1,39 @@
 import { cn } from "@/lib/cn";
 
-type Tone = "neutral" | "success" | "warning" | "danger" | "brand";
+export type BadgeTone = "neutral" | "success" | "warning" | "danger" | "brand" | "info" | "accent";
 
-const TONE_CLASSES: Record<Tone, string> = {
-  neutral: "bg-surface-sunken text-ink-muted",
-  success: "bg-lime-100 text-lime-800",
-  warning: "bg-amber-100 text-amber-800",
-  danger: "bg-red-50 text-red-700",
-  brand: "bg-brand-100 text-brand-800",
+const TONE_CLASSES: Record<BadgeTone, string> = {
+  neutral: "bg-surface-sunken text-ink-muted ring-line-strong/60",
+  success: "bg-success-soft text-success-ink ring-success/25",
+  warning: "bg-warning-soft text-warning-ink ring-warning/25",
+  danger: "bg-danger-soft text-danger-ink ring-danger/25",
+  brand: "bg-accent-soft text-accent-ink ring-accent/20",
+  accent: "bg-accent-soft text-accent-ink ring-accent/20",
+  info: "bg-info-soft text-info-ink ring-info/25",
 };
 
-/** Maps common backend status strings to a sensible tone automatically -
- * pages can still pass `tone` explicitly to override. */
-function toneForStatus(status: string): Tone {
+const DOT_CLASSES: Record<BadgeTone, string> = {
+  neutral: "bg-ink-faint",
+  success: "bg-success",
+  warning: "bg-warning",
+  danger: "bg-danger",
+  brand: "bg-accent",
+  accent: "bg-accent",
+  info: "bg-info",
+};
+
+/** Maps common backend status strings to a tone; pass `tone` to override. */
+export function toneForStatus(status: string): BadgeTone {
   const s = status.toUpperCase();
-  if (["READY", "OK", "ACTIVE", "COMPLETED", "SENT"].includes(s)) return "success";
-  if (["REJECTED", "FAILED", "DEAD", "ERROR"].includes(s)) return "danger";
-  if (["PENDING", "VALIDATING", "COMMITTING", "QUEUED", "RETRYING"].includes(s)) return "warning";
+  if (["READY", "OK", "ACTIVE", "COMPLETED", "SENT", "APPROVED", "ENABLED", "OPEN_NOW", "SIGNIFICANT", "HEALTHY", "COMMITTED"].includes(s))
+    return "success";
+  if (["REJECTED", "FAILED", "DEAD", "ERROR", "CRITICAL", "BLOCKED", "INVALIDATED", "DISABLED", "FAILED_UNCONFIRMED"].includes(s))
+    return "danger";
+  if (
+    ["PENDING", "PENDING_APPROVAL", "VALIDATING", "COMMITTING", "QUEUED", "RETRYING", "WARNING", "PAUSED", "DRAFT", "AMBIGUOUS", "PREVIEW_READY", "AUDIENCE_GENERATING"].includes(s)
+  )
+    return "warning";
+  if (["RUNNING", "SCHEDULED", "PLANNED", "SUBMITTING", "RESERVED"].includes(s)) return "info";
   return "neutral";
 }
 
@@ -24,21 +41,28 @@ export function Badge({
   children,
   tone,
   className,
+  dot,
+  title,
 }: {
   children: React.ReactNode;
-  tone?: Tone;
+  tone?: BadgeTone;
   className?: string;
+  /** Leading status dot (identity is still carried by the label). */
+  dot?: boolean;
+  title?: string;
 }) {
   const resolvedTone = tone ?? (typeof children === "string" ? toneForStatus(children) : "neutral");
   return (
     <span
+      title={title}
       className={cn(
-        "inline-flex items-center rounded-full px-2.5 py-0.5 text-[12px] font-medium",
+        "inline-flex max-w-full items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-[3px] text-[11.5px] font-medium leading-none ring-1 ring-inset",
         TONE_CLASSES[resolvedTone],
         className
       )}
     >
-      {children}
+      {dot && <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", DOT_CLASSES[resolvedTone])} aria-hidden="true" />}
+      {typeof children === "string" ? children.replace(/_/g, " ") : children}
     </span>
   );
 }

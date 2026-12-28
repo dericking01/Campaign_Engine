@@ -61,7 +61,7 @@ export function StackedBarChart({ rows, legend }: { rows: BarRow[]; legend: BarS
                           onMouseLeave={() => setHover(null)}
                           onFocus={() => setHover({ category: row.category, segment: seg })}
                           onBlur={() => setHover(null)}
-                          className="relative h-4 min-w-[3px] shrink-0 transition-[filter,opacity] focus:outline-none"
+                          className="relative h-4 min-w-[3px] shrink-0 transition-[filter,opacity] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
                           style={{
                             width: `${widthPct}%`,
                             backgroundColor: seg.color,
@@ -72,9 +72,9 @@ export function StackedBarChart({ rows, legend }: { rows: BarRow[]; legend: BarS
                           aria-label={`${row.category} · ${seg.label}: ${seg.value.toLocaleString()}`}
                         >
                           {isHovered && (
-                            <span className="pointer-events-none absolute -top-9 left-1/2 z-10 -translate-x-1/2 whitespace-nowrap rounded-md bg-ink px-2.5 py-1.5 text-[11.5px] text-white shadow-lifted">
+                            <span className="pointer-events-none absolute -top-9 left-1/2 z-10 -translate-x-1/2 whitespace-nowrap rounded-md border border-line bg-surface-raised px-2.5 py-1.5 text-[11.5px] text-ink shadow-lifted">
                               <strong className="font-semibold">{seg.value.toLocaleString()}</strong>{" "}
-                              <span className="text-white/70">{seg.label}</span>
+                              <span className="text-ink-muted">{seg.label}</span>
                             </span>
                           )}
                         </button>

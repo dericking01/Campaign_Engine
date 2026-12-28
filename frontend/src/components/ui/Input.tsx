@@ -3,65 +3,50 @@
 import { forwardRef, useId, useState } from "react";
 import { Eye, EyeOff } from "lucide-react";
 import { cn } from "@/lib/cn";
+import { Field, controlBase, controlBorder } from "./Field";
 
-interface InputProps extends React.InputHTMLAttributes<HTMLInputElement> {
-  label?: string;
+export interface InputProps extends Omit<React.InputHTMLAttributes<HTMLInputElement>, "size"> {
+  label?: React.ReactNode;
   error?: string;
-  hint?: string;
+  hint?: React.ReactNode;
   icon?: React.ReactNode;
+  /** Element rendered inside the right edge (unit, button). */
+  trailing?: React.ReactNode;
+  size?: "sm" | "md";
+  wrapperClassName?: string;
 }
 
 const Input = forwardRef<HTMLInputElement, InputProps>(
-  ({ className, label, error, hint, icon, id, ...props }, ref) => {
+  ({ className, label, error, hint, icon, trailing, id, size = "md", wrapperClassName, required, ...props }, ref) => {
     const autoId = useId();
     const inputId = id ?? autoId;
-
     return (
-      <div className="w-full">
-        {label && (
-          <label
-            htmlFor={inputId}
-            className="mb-1.5 block text-[13px] font-medium text-ink-muted"
-          >
-            {label}
-          </label>
-        )}
+      <Field id={inputId} label={label} hint={hint} error={error} required={required} className={wrapperClassName}>
         <div className="relative">
           {icon && (
-            <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-ink-faint [&>svg]:h-[18px] [&>svg]:w-[18px]">
+            <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-ink-faint [&>svg]:h-[17px] [&>svg]:w-[17px]">
               {icon}
             </span>
           )}
           <input
             ref={ref}
             id={inputId}
-            aria-invalid={!!error}
+            required={required}
+            aria-invalid={!!error || undefined}
             aria-describedby={error ? `${inputId}-error` : hint ? `${inputId}-hint` : undefined}
             className={cn(
-              "h-11 w-full rounded-lg border bg-white px-3.5 text-[14.5px] text-ink placeholder:text-ink-faint",
-              "transition-all duration-150 ease-out",
-              "focus:outline-none focus:ring-4",
+              controlBase,
+              controlBorder(error),
+              size === "sm" ? "h-9 px-3 text-[13.5px]" : "h-11 px-3.5 text-[14.5px]",
               icon ? "pl-10" : undefined,
-              error
-                ? "border-red-300 focus:border-red-400 focus:ring-red-400/15"
-                : "border-line-strong focus:border-brand-400 focus:ring-brand-300/20",
-              props.disabled && "cursor-not-allowed bg-surface-sunken text-ink-faint",
+              trailing ? "pr-12" : undefined,
               className
             )}
             {...props}
           />
+          {trailing && <span className="absolute right-2 top-1/2 flex -translate-y-1/2 items-center">{trailing}</span>}
         </div>
-        {error && (
-          <p id={`${inputId}-error`} className="mt-1.5 text-[13px] text-red-600">
-            {error}
-          </p>
-        )}
-        {!error && hint && (
-          <p id={`${inputId}-hint`} className="mt-1.5 text-[13px] text-ink-faint">
-            {hint}
-          </p>
-        )}
-      </div>
+      </Field>
     );
   }
 );
@@ -70,21 +55,22 @@ Input.displayName = "Input";
 const PasswordInput = forwardRef<HTMLInputElement, InputProps>((props, ref) => {
   const [visible, setVisible] = useState(false);
   return (
-    <div className="relative">
-      <Input ref={ref} type={visible ? "text" : "password"} className="pr-11" {...props} />
-      <button
-        type="button"
-        tabIndex={-1}
-        onClick={() => setVisible((v) => !v)}
-        aria-label={visible ? "Hide password" : "Show password"}
-        className={cn(
-          "absolute right-3 text-ink-faint hover:text-ink-muted transition-colors",
-          props.label ? "top-[38px]" : "top-1/2 -translate-y-1/2"
-        )}
-      >
-        {visible ? <EyeOff className="h-[18px] w-[18px]" /> : <Eye className="h-[18px] w-[18px]" />}
-      </button>
-    </div>
+    <Input
+      ref={ref}
+      {...props}
+      type={visible ? "text" : "password"}
+      trailing={
+        <button
+          type="button"
+          onClick={() => setVisible((v) => !v)}
+          aria-label={visible ? "Hide password" : "Show password"}
+          aria-pressed={visible}
+          className="focus-ring flex h-8 w-8 items-center justify-center rounded-md text-ink-faint transition-colors hover:text-ink"
+        >
+          {visible ? <EyeOff className="h-[17px] w-[17px]" /> : <Eye className="h-[17px] w-[17px]" />}
+        </button>
+      }
+    />
   );
 });
 PasswordInput.displayName = "PasswordInput";
