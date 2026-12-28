@@ -84,6 +84,15 @@ def dispatch_command(message_id: int, campaign_run_id: int, msisdn: str, channel
 # ===========================================================================
 
 
+def _assert_campaign_hours(db: Session) -> None:
+    """Start/resume only inside the mandatory campaign hours (08:00-18:30 EAT)."""
+    from app.services import campaign_hours
+    from app.services.campaign_service import CampaignNotRunnable
+
+    if not campaign_hours.is_open(db):
+        raise CampaignNotRunnable(campaign_hours.CLOSED_REASON)
+
+
 def request_run_start(db: Session, campaign_run_id: int, actor_id: int | None = None) -> CampaignRun:
     run = db.get(CampaignRun, campaign_run_id)
     if run is None:
@@ -93,6 +102,7 @@ def request_run_start(db: Session, campaign_run_id: int, actor_id: int | None = 
     campaign = db.get(Campaign, run.campaign_id)
     from app.services.campaign_service import assert_runnable
     assert_runnable(db, campaign)  # approved and unchanged since approval (raises CampaignNotRunnable)
+    _assert_campaign_hours(db)
     stale = elig.projection_freshness(db, list(campaign.product_exclusion_codes or []))
     if stale:
         raise ValueError(str(elig.ProjectionStale(stale)) + " - run a subscriber sync first")
@@ -299,6 +309,7 @@ def resume_run(db: Session, campaign_run_id: int, actor_id: int | None = None) -
     campaign = db.get(Campaign, run.campaign_id)
     from app.services.campaign_service import assert_runnable
     assert_runnable(db, campaign)  # approved and unchanged since approval (raises CampaignNotRunnable)
+    _assert_campaign_hours(db)
     stale = elig.projection_freshness(db, list(campaign.product_exclusion_codes or []))
     if stale:
         raise ValueError(str(elig.ProjectionStale(stale)) + " - run a subscriber sync first")

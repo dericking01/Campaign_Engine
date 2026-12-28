@@ -445,7 +445,7 @@ class ScheduleIn(BaseModel):
     start_date: date | None = None
     end_date: date | None = None
     window_start: time = time(8, 0)
-    window_end: time = time(20, 0)
+    window_end: time = time(18, 30)
     prepare_minutes_before: int = 30
     continue_next_window: bool = False
     catch_up_missed: bool = False
@@ -470,6 +470,10 @@ def set_schedule(campaign_id: int, req: ScheduleIn, db: Session = Depends(get_db
         raise HTTPException(status.HTTP_409_CONFLICT, "campaign is archived")
     if req.window_end <= req.window_start:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "window_end must be after window_start (same day)")
+    from app.services import campaign_hours
+    if not campaign_hours.window_within_hours(req.window_start, req.window_end):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            "schedule window must lie within the permitted campaign hours 08:00-18:30 EAT")
     if req.schedule_type == "ONE_TIME" and req.run_date is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "run_date is required for a one-time schedule")
     if req.schedule_type == "RECURRING":

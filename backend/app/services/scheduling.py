@@ -35,7 +35,7 @@ def is_due(s, d: date) -> bool:
 def window_bounds(s, d: date) -> tuple[datetime, datetime]:
     tz = tz_of(s)
     ws = _g(s, "window_start") or time(8, 0)
-    we = _g(s, "window_end") or time(20, 0)
+    we = _g(s, "window_end") or time(18, 30)
     return datetime.combine(d, ws, tz), datetime.combine(d, we, tz)
 
 

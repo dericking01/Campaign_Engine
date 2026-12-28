@@ -43,6 +43,7 @@ from app.core.logging import configure_logging, get_logger
 from app.gateways import kannel
 from app.kafka.producer import close_producer
 from app.observability import metrics
+from app.services import campaign_hours
 from app.services.settings_service import cached_flag
 from app.redis.ratelimit import RateLimiterUnavailable, acquire_blocking, stale_slots_taken
 from app.services import dispatch_service as ds
@@ -144,6 +145,9 @@ def submit_one(rec: Record, cand: elig.DispatchCandidate) -> None:
     if claim is None:
         rec.resolved = True  # raced with pause/stop/another delivery - nothing to do
         return
+    if not campaign_hours.is_open():
+        _release(claim)  # unresolved: rewound, delivered again in the next permitted window
+        return
     # The rate-limit slot is taken AFTER the claim commit and immediately
     # before the request, so the gateway sees the limiter's spacing (the
     # claim commit's variable latency no longer sits between slot and send).
@@ -160,6 +164,13 @@ def submit_one(rec: Record, cand: elig.DispatchCandidate) -> None:
         if not _release(claim):
             rec.resolved = True  # could not un-claim: the claim reaper resolves it conservatively
         return  # unresolved, back to QUEUED - retried
+    # Mandatory campaign hours, re-checked after any rate-limiter wait and
+    # immediately before the request: no gateway request starts at/after 18:30.
+    if not campaign_hours.is_open():
+        metrics.incr(f"dispatch:{CHANNEL}:held_outside_campaign_hours")
+        if not _release(claim):
+            rec.resolved = True  # could not un-claim: the claim reaper resolves it conservatively
+        return
     rec.resolved = True  # claimed and about to send: must never be re-sent from this record
     result = ds.submit_claimed(claim, text_body=cmd.get("text"), sender_id=cmd.get("sender_id") or "")
     metrics.incr(f"dispatch:{CHANNEL}:gateway_requests", rate=True)
@@ -291,13 +302,16 @@ class DispatchWorker:
             while not shutdown_requested():
                 self.hb.beat()
                 enabled = cached_flag(SessionLocal, "dispatch_enabled")
-                if not enabled:
-                    # Master dispatch kill switch: consume nothing, send nothing.
+                hours_open = campaign_hours.is_open()
+                if not enabled or not hours_open:
+                    # Master dispatch kill switch, or outside the mandatory
+                    # campaign hours: consume nothing, send nothing.
                     # Commands stay in Kafka; nothing is skipped.
                     if not self.kill_paused:
                         self.consumer.pause(self.consumer.assignment())
                         self.kill_paused = True
-                        logger.warning("dispatch.kill_switch_off_paused")
+                        logger.warning("dispatch.kill_switch_off_paused" if not enabled
+                                       else "dispatch.campaign_hours_closed_paused")
                     stray = self.consumer.poll(0.5)  # stays in the group
                     if stray is not None and not stray.error():
                         # A partition assigned after the pause (rebalance) delivered a
@@ -305,13 +319,13 @@ class DispatchWorker:
                         self.consumer.seek(TopicPartition(stray.topic(), stray.partition(), stray.offset()))
                         self.consumer.pause(self.consumer.assignment())
                     self.watchdog.check(paused=True)
-                    self.hb.beat(dispatch_enabled=False)
+                    self.hb.beat(dispatch_enabled=enabled, campaign_hours_open=hours_open)
                     continue
                 if self.kill_paused:
                     self.consumer.resume(self.consumer.assignment())
                     self.kill_paused = False
-                    self.hb.beat(force=True, dispatch_enabled=True)
-                    logger.info("dispatch.kill_switch_on_resumed")
+                    self.hb.beat(force=True, dispatch_enabled=True, campaign_hours_open=True)
+                    logger.info("dispatch.dispatch_resumed")
                 reason = self.watchdog.check()
                 if reason:
                     self.exit_code = WATCHDOG_EXIT_CODE  # restart with a fresh Kafka client

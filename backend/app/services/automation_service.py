@@ -117,6 +117,28 @@ def pause_closed_windows(db: Session, now: datetime) -> int:
     return n
 
 
+def pause_outside_campaign_hours(db: Session, now: datetime) -> int:
+    """Mandatory campaign hours: every RUNNING run (manual or scheduled) is
+    paused once 18:30 EAT is reached. Queued messages, audience reservations
+    and rotation progress are kept; a manual run is resumed by an operator
+    inside the next permitted window, a scheduled one by its continuation
+    policy. Runs regardless of the automation switch."""
+    from app.services import campaign_hours
+    from app.services.dispatch_service import pause_run
+
+    if campaign_hours.is_open_at(now):
+        return 0
+    ids = [r[0] for r in db.execute(text("SELECT id FROM campaign.campaign_runs WHERE status = 'RUNNING'"))]
+    n = 0
+    for rid in ids:
+        if pause_run(db, rid, None, reason=campaign_hours.CLOSED_REASON):
+            db.commit()
+            n += 1
+    if n:
+        logger.warning("automation.paused_outside_campaign_hours", runs=n)
+    return n
+
+
 def _handle_schedule(db: Session, sched: dict, now: datetime) -> None:
     from app.services import campaign_service as cs
     from app.services import dispatch_service as ds
@@ -258,6 +280,7 @@ def _tick_body(db: Session) -> dict:
     now = automation_now(db)
     enabled = bool(get_setting(db, "automation_enabled", False))
     paused = pause_closed_windows(db, now)
+    paused += pause_outside_campaign_hours(db, now)
     handled = 0
     if enabled:
         for sched in _schedules(db):
