@@ -22,44 +22,60 @@ let trapSeq = 0;
  * container) and restores it to the previously focused element on close. */
 export function useFocusTrap(ref: React.RefObject<HTMLElement>, active: boolean) {
   useEffect(() => {
-    if (!active || !ref.current) return;
-    const root = ref.current;
-    const previouslyFocused = document.activeElement as HTMLElement | null;
-    const initial =
-      root.querySelector<HTMLElement>("[data-autofocus]") ?? focusableIn(root)[0] ?? root;
-    // Defer so the element is laid out (animations, portals).
-    const raf = requestAnimationFrame(() => initial.focus({ preventScroll: true }));
-    const trapId = ++trapSeq;
-    trapStack.push(trapId);
-
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key !== "Tab" || trapStack[trapStack.length - 1] !== trapId) return;
-      const items = focusableIn(root);
-      if (items.length === 0) {
-        e.preventDefault();
-        root.focus();
-        return;
-      }
-      const first = items[0];
-      const last = items[items.length - 1];
-      const current = document.activeElement;
-      if (e.shiftKey && (current === first || !root.contains(current))) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && (current === last || !root.contains(current))) {
-        e.preventDefault();
-        first.focus();
-      }
-    }
-    document.addEventListener("keydown", onKeyDown);
+    if (!active) return;
+    // Overlays render through a Portal that mounts its children one render
+    // after opening, so the panel may not exist yet: attach once it does.
+    let detach: (() => void) | undefined;
+    let wait = 0;
+    let tries = 0;
+    const attach = () => {
+      if (ref.current) detach = install(ref.current);
+      else if (tries++ < 60) wait = requestAnimationFrame(attach);
+    };
+    attach();
     return () => {
-      cancelAnimationFrame(raf);
-      document.removeEventListener("keydown", onKeyDown);
-      const i = trapStack.indexOf(trapId);
-      if (i >= 0) trapStack.splice(i, 1);
-      if (previouslyFocused && document.contains(previouslyFocused)) previouslyFocused.focus({ preventScroll: true });
+      cancelAnimationFrame(wait);
+      detach?.();
     };
   }, [active, ref]);
+}
+
+function install(root: HTMLElement): () => void {
+  const previouslyFocused = document.activeElement as HTMLElement | null;
+  const initial =
+    root.querySelector<HTMLElement>("[data-autofocus]") ?? focusableIn(root)[0] ?? root;
+  // Defer so the element is laid out (animations, portals).
+  const raf = requestAnimationFrame(() => initial.focus({ preventScroll: true }));
+  const trapId = ++trapSeq;
+  trapStack.push(trapId);
+
+  function onKeyDown(e: KeyboardEvent) {
+    if (e.key !== "Tab" || trapStack[trapStack.length - 1] !== trapId) return;
+    const items = focusableIn(root);
+    if (items.length === 0) {
+      e.preventDefault();
+      root.focus();
+      return;
+    }
+    const first = items[0];
+    const last = items[items.length - 1];
+    const current = document.activeElement;
+    if (e.shiftKey && (current === first || !root.contains(current))) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (current === last || !root.contains(current))) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+  document.addEventListener("keydown", onKeyDown);
+  return () => {
+    cancelAnimationFrame(raf);
+    document.removeEventListener("keydown", onKeyDown);
+    const i = trapStack.indexOf(trapId);
+    if (i >= 0) trapStack.splice(i, 1);
+    if (previouslyFocused && document.contains(previouslyFocused)) previouslyFocused.focus({ preventScroll: true });
+  };
 }
 
 /** Locks page scroll while an overlay is open (stacked overlays share one lock). */
