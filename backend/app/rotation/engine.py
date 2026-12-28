@@ -42,6 +42,7 @@ from sqlalchemy.orm import Session
 
 from app.core.logging import get_logger
 from app.services.eligibility_service import DEFAULT_COOLDOWN_CATEGORY
+from app.services import frequency_service as freq
 
 logger = get_logger(component="rotation_engine")
 
@@ -104,6 +105,7 @@ _SUB = """EXISTS (SELECT 1 FROM campaign.customer_subscription_state s
 _COOL = """EXISTS (SELECT 1 FROM campaign.cooldown_state cd
                    WHERE cd.customer_msisdn = bm.customer_msisdn AND cd.campaign_category = :category
                      AND cd.cooldown_until > now())"""
+_FREQ = freq.at_cap_exists("bm.customer_msisdn")
 _CONSUMED = """EXISTS (SELECT 1 FROM campaign.rotation_members rm
                        WHERE rm.base_id = :base_id AND rm.customer_msisdn = bm.customer_msisdn
                          AND (rm.state = 'RESERVED'
@@ -114,7 +116,7 @@ def zone_breakdown(db: Session, *, base_id: int, base_version_id: int, zone: str
                    excluded: list[str], category: str) -> dict:
     """Non-overlapping counts for the zone's base members: each member is
     counted once, under the first matching rule in the precedence
-    DND > ALREADY_SUBSCRIBED > COOLDOWN > ROTATION_CONSUMED; 'available' =
+    DND > ALREADY_SUBSCRIBED > COOLDOWN > FREQUENCY_CAP > ROTATION_CONSUMED; 'available' =
     none matched. Sums to base_members."""
     row = db.execute(
         text("""
@@ -122,6 +124,7 @@ def zone_breakdown(db: Session, *, base_id: int, base_version_id: int, zone: str
                    count(*) FILTER (WHERE c = 1) AS dnd,
                    count(*) FILTER (WHERE c = 2) AS already_subscribed,
                    count(*) FILTER (WHERE c = 3) AS cooldown,
+                   count(*) FILTER (WHERE c = 5) AS frequency_cap,
                    count(*) FILTER (WHERE c = 4) AS rotation_consumed,
                    count(*) FILTER (WHERE c = 0) AS available
             FROM (
@@ -130,7 +133,8 @@ def zone_breakdown(db: Session, *, base_id: int, base_version_id: int, zone: str
                 -- probe per member instead of up to four correlated index probes
                 -- (minutes on a 4M-member zone -> seconds).
                 SELECT CASE WHEN dnd.m IS NOT NULL THEN 1 WHEN sub.m IS NOT NULL THEN 2
-                            WHEN cd.m IS NOT NULL THEN 3 WHEN rm.m IS NOT NULL THEN 4 ELSE 0 END AS c
+                            WHEN cd.m IS NOT NULL THEN 3 WHEN fq.m IS NOT NULL THEN 5
+                            WHEN rm.m IS NOT NULL THEN 4 ELSE 0 END AS c
                 FROM campaign.base_members bm
                 LEFT JOIN (SELECT DISTINCT customer_msisdn AS m FROM campaign.dnd_records
                            WHERE is_active) dnd ON dnd.m = bm.customer_msisdn
@@ -140,6 +144,7 @@ def zone_breakdown(db: Session, *, base_id: int, base_version_id: int, zone: str
                 LEFT JOIN (SELECT customer_msisdn AS m FROM campaign.cooldown_state
                            WHERE campaign_category = :category AND cooldown_until > now()) cd
                        ON cd.m = bm.customer_msisdn
+                LEFT JOIN ({at_cap_set}) fq ON fq.m = bm.customer_msisdn
                 LEFT JOIN (SELECT customer_msisdn AS m FROM campaign.rotation_members
                            WHERE base_id = :base_id
                              AND (state = 'RESERVED'
@@ -147,7 +152,7 @@ def zone_breakdown(db: Session, *, base_id: int, base_version_id: int, zone: str
                        ON rm.m = bm.customer_msisdn
                 WHERE bm.base_version_id = :bv AND bm.territory = :zone
             ) x
-        """),
+        """.replace("{at_cap_set}", freq.AT_CAP_SET)),
         {"base_id": base_id, "bv": base_version_id, "zone": zone, "cycle": cycle, "excluded": excluded,
          "category": category},
     ).one()
@@ -163,7 +168,7 @@ def _select_into(db: Session, *, campaign_run_id: int, base_id: int, base_versio
             WITH cand AS (
                 SELECT bm.customer_msisdn FROM campaign.base_members bm
                 WHERE bm.base_version_id = :bv AND bm.territory = :zone
-                  AND NOT {_DND} AND NOT {_SUB} AND NOT {_COOL} AND NOT {_CONSUMED}
+                  AND NOT {_DND} AND NOT {_SUB} AND NOT {_COOL} AND NOT {_FREQ} AND NOT {_CONSUMED}
                   AND NOT EXISTS (SELECT 1 FROM campaign.audience_members am
                                   WHERE am.campaign_run_id = :run_id AND am.customer_msisdn = bm.customer_msisdn)
                 ORDER BY bm.customer_msisdn

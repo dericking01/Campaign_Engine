@@ -25,6 +25,7 @@ class EligibilityPreviewResponse(BaseModel):
     dnd_excluded: int
     subscriber_excluded: int
     cooldown_excluded: int
+    frequency_excluded: int = 0
     final_eligible: int
     zone_breakdown: dict[str, int]
 

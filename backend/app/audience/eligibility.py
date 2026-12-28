@@ -14,6 +14,8 @@ customer_subscription_state projection (app.services.subscription_service).
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.services import frequency_service as freq
+
 
 def compute_eligibility_preview(
     db: Session,
@@ -38,7 +40,11 @@ def compute_eligibility_preview(
                 ) AS cooldown_excluded,
                 count(*) FILTER (
                     WHERE dnd.customer_msisdn IS NULL AND sub.customer_msisdn IS NULL
-                          AND cd.customer_msisdn IS NULL
+                          AND cd.customer_msisdn IS NULL AND fq.m IS NOT NULL
+                ) AS frequency_excluded,
+                count(*) FILTER (
+                    WHERE dnd.customer_msisdn IS NULL AND sub.customer_msisdn IS NULL
+                          AND cd.customer_msisdn IS NULL AND fq.m IS NULL
                 ) AS final_eligible
             FROM campaign.base_members bm
             LEFT JOIN campaign.dnd_records dnd
@@ -51,8 +57,9 @@ def compute_eligibility_preview(
                    ON cd.customer_msisdn = bm.customer_msisdn
                   AND cd.campaign_category = :campaign_category
                   AND cd.cooldown_until > now()
+            LEFT JOIN (AT_CAP_SET) fq ON fq.m = bm.customer_msisdn
             WHERE bm.base_version_id = :base_version_id
-        """),
+        """.replace("AT_CAP_SET", freq.AT_CAP_SET)),
         {
             "base_version_id": base_version_id,
             "excluded_product_codes": excluded_product_codes,
@@ -74,11 +81,13 @@ def compute_eligibility_preview(
                    ON cd.customer_msisdn = bm.customer_msisdn
                   AND cd.campaign_category = :campaign_category
                   AND cd.cooldown_until > now()
+            LEFT JOIN (AT_CAP_SET) fq ON fq.m = bm.customer_msisdn
             WHERE bm.base_version_id = :base_version_id
               AND dnd.customer_msisdn IS NULL AND sub.customer_msisdn IS NULL AND cd.customer_msisdn IS NULL
+              AND fq.m IS NULL
             GROUP BY 1
             ORDER BY 2 DESC
-        """),
+        """.replace("AT_CAP_SET", freq.AT_CAP_SET)),
         {
             "base_version_id": base_version_id,
             "excluded_product_codes": excluded_product_codes,
@@ -91,6 +100,7 @@ def compute_eligibility_preview(
         "dnd_excluded": totals["dnd_excluded"],
         "subscriber_excluded": totals["subscriber_excluded"],
         "cooldown_excluded": totals["cooldown_excluded"],
+        "frequency_excluded": totals["frequency_excluded"],
         "final_eligible": totals["final_eligible"],
         "zone_breakdown": {row.zone: row.eligible_count for row in zone_breakdown},
     }

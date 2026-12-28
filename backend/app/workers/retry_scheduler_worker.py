@@ -25,6 +25,7 @@ from app.core.db import SessionLocal
 from app.core.logging import configure_logging, get_logger
 from app.kafka.producer import close_producer
 from app.observability import metrics
+from app.services import frequency_service as freq
 from app.services import recovery_service as rec
 from app.workers.runtime import Heartbeat, backoff_delay, install_signal_handlers, shutdown_requested, \
     sleep_interruptible
@@ -127,6 +128,7 @@ def run() -> None:
     hb = Heartbeat("retry-scheduler")
     watermark = DispatchWatermark()
     next_recovery = 0.0
+    next_prune = time.time() + 300
     failures = 0
     logger.info("retry_scheduler.start", recovery_interval_s=settings.recovery_interval_seconds,
                 claim_expiry_s=settings.dispatch_claim_expiry_seconds,
@@ -149,6 +151,12 @@ def run() -> None:
                     if expired or stranded or swept["completed"] or swept["finalized"]:
                         logger.info("recovery.pass", expired=expired, stranded=stranded, **swept)
                     next_recovery = time.time() + settings.recovery_interval_seconds
+                if time.time() >= next_prune:
+                    # Frequency ledger rows long past the 168 h window (bounded batch).
+                    pruned = freq.prune(db)
+                    if pruned:
+                        logger.info("frequency.ledger_pruned", rows=pruned)
+                    next_prune = time.time() + (60 if pruned else 3600)
                 failures = 0
                 sleep_interruptible(0.2 if moved else POLL_INTERVAL_SECONDS)
             except Exception as exc:  # noqa: BLE001 - keep the loop alive; back off

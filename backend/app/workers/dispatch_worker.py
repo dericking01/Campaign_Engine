@@ -132,6 +132,18 @@ def _release(claim) -> bool:
         db.close()
 
 
+def _frequency_ok(claim) -> bool:
+    db = SessionLocal()
+    try:
+        return ds.verify_frequency(db, claim)
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        logger.error("dispatch.frequency_recheck_failed", message_id=claim.message_id, error_type=type(exc).__name__)
+        return False
+    finally:
+        db.rollback()
+        db.close()
+
+
 def submit_one(rec: Record, cand: elig.DispatchCandidate) -> None:
     """Runs in the worker pool. Sets rec.resolved once the record no longer
     needs redelivery. Raises on pre-claim infrastructure failure."""
@@ -170,6 +182,14 @@ def submit_one(rec: Record, cand: elig.DispatchCandidate) -> None:
         metrics.incr(f"dispatch:{CHANNEL}:held_outside_campaign_hours")
         if not _release(claim):
             rec.resolved = True  # could not un-claim: the claim reaper resolves it conservatively
+        return
+    # Global frequency cap, re-checked immediately before the request. Fail
+    # closed: on any doubt the claim is released (unresolved -> redelivered),
+    # and the next claim re-evaluates the cap authoritatively.
+    if not _frequency_ok(claim):
+        metrics.incr(f"dispatch:{CHANNEL}:frequency_recheck_held")
+        if not _release(claim):
+            rec.resolved = True
         return
     rec.resolved = True  # claimed and about to send: must never be re-sent from this record
     result = ds.submit_claimed(claim, text_body=cmd.get("text"), sender_id=cmd.get("sender_id") or "")

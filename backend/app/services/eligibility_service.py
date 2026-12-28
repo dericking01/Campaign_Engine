@@ -36,6 +36,8 @@ from datetime import datetime, timezone
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.services import frequency_service as freq
+
 from app.core.config import get_settings
 
 settings = get_settings()
@@ -44,6 +46,7 @@ DEFAULT_COOLDOWN_CATEGORY = "GENERAL"
 REASON_DND = "DND"
 REASON_SUBSCRIBED = "ALREADY_SUBSCRIBED"
 REASON_COOLDOWN = "COOLDOWN"
+REASON_FREQUENCY = freq.REASON_FREQUENCY
 
 
 class ProjectionStale(RuntimeError):
@@ -142,6 +145,9 @@ class DispatchCandidate:
     reason: str | None  # first failing eligibility rule, None = eligible
 
 
+_AT_CAP_M = freq.at_cap_exists("m.customer_msisdn", exclude_message="(m.campaign_run_id, m.id)")
+
+
 def load_dispatch_candidates(db: Session, campaign_run_id: int, message_ids: list[int]) -> list[DispatchCandidate]:
     """One round trip for a batch of one run's messages: current message +
     run status and every eligibility rule. Scoped to a single run so the
@@ -170,12 +176,13 @@ def load_dispatch_candidates(db: Session, campaign_run_id: int, message_ids: lis
                            WHERE cd.customer_msisdn = m.customer_msisdn
                              AND cd.campaign_category = COALESCE(c.cooldown_category, :default_cat)
                              AND cd.cooldown_until > now()
-                             AND cd.last_campaign_run_id IS DISTINCT FROM m.campaign_run_id) AS in_cooldown
+                             AND cd.last_campaign_run_id IS DISTINCT FROM m.campaign_run_id) AS in_cooldown,
+                   {at_cap} AS at_cap
             FROM campaign.messages m
             JOIN campaign.campaign_runs r ON r.id = m.campaign_run_id
             JOIN campaign.campaigns c ON c.id = r.campaign_id
             WHERE m.campaign_run_id = :rid AND m.id = ANY(CAST(:ids AS bigint[]))
-        """),
+        """.replace("{at_cap}", _AT_CAP_M)),
         {"rid": campaign_run_id, "ids": message_ids, "default_cat": DEFAULT_COOLDOWN_CATEGORY,
          "final_check": settings.dispatch_final_subscriber_check},
     ).all()
@@ -189,6 +196,8 @@ def load_dispatch_candidates(db: Session, campaign_run_id: int, message_ids: lis
                 reason = REASON_SUBSCRIBED
             elif r.in_cooldown:
                 reason = REASON_COOLDOWN
+            elif r.at_cap:
+                reason = REASON_FREQUENCY
         out.append(
             DispatchCandidate(
                 message_id=r.id,
@@ -214,7 +223,7 @@ def load_dispatch_candidates(db: Session, campaign_run_id: int, message_ids: lis
 def suppress_ineligible_created_messages(db: Session, campaign_run_id: int) -> dict[str, int]:
     """At run start: CREATED messages whose customer became ineligible
     since audience generation are marked SUPPRESSED with the reason
-    (precedence DND > ALREADY_SUBSCRIBED > COOLDOWN). Staff copies are
+    (precedence DND > ALREADY_SUBSCRIBED > COOLDOWN > FREQUENCY_CAP). Staff copies are
     exempt. Returns counts per reason. Caller commits."""
     counts: dict[str, int] = {}
     common = """
@@ -237,6 +246,7 @@ def suppress_ineligible_created_messages(db: Session, campaign_run_id: int) -> d
                                       AND cd.campaign_category = COALESCE(c.cooldown_category, :default_cat)
                                       AND cd.cooldown_until > now()
                                       AND cd.last_campaign_run_id IS DISTINCT FROM m.campaign_run_id)""",
+        REASON_FREQUENCY: _AT_CAP_M,
     }
     for reason, pred in predicates.items():
         n = db.execute(

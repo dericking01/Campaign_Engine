@@ -10,6 +10,9 @@ class _DB:
     def close(self):
         pass
 
+    def rollback(self):
+        pass
+
 
 @pytest.fixture
 def worker(monkeypatch):
@@ -18,6 +21,7 @@ def worker(monkeypatch):
     calls = {"sent": 0, "released": 0}
     monkeypatch.setattr(dw, "SessionLocal", lambda: _DB())
     monkeypatch.setattr(dw.ds, "claim_message", lambda db, **kw: object())
+    monkeypatch.setattr(dw.ds, "verify_frequency", lambda db, claim: calls.setdefault("freq_ok", True))
     monkeypatch.setattr(dw, "_release", lambda claim: calls.__setitem__("released", calls["released"] + 1) or True)
     monkeypatch.setattr(dw.ds, "submit_claimed", lambda *a, **k: calls.__setitem__("sent", calls["sent"] + 1))
     monkeypatch.setattr(dw, "_record_outcome_with_retry", lambda *a: None)
@@ -61,3 +65,33 @@ def test_open_window_sends(worker, monkeypatch):
     rec = dw.Record(Msg("t", 0, 1, {}), {"text": "x"})
     dw.submit_one(rec, _cand())
     assert calls["sent"] == 1 and rec.resolved is True
+
+
+def test_frequency_recheck_failure_holds_the_message(worker, monkeypatch):
+    """Global frequency cap re-checked after the rate-limiter wait: if the
+    reservation is no longer valid nothing is sent and the claim is released."""
+    dw, calls = worker
+    monkeypatch.setattr(dw.campaign_hours, "is_open", lambda db=None: True)
+    monkeypatch.setattr(dw, "acquire_blocking", lambda *a, **k: True)
+    monkeypatch.setattr(dw.ds, "verify_frequency", lambda db, claim: False)
+    rec = dw.Record(Msg("t", 0, 1, {}), {"text": "x"})
+    dw.submit_one(rec, _cand())
+    assert calls["sent"] == 0 and calls["released"] == 1 and rec.resolved is False
+
+
+def test_frequency_recheck_error_fails_closed(worker, monkeypatch):
+    dw, calls = worker
+    monkeypatch.setattr(dw.campaign_hours, "is_open", lambda db=None: True)
+    monkeypatch.setattr(dw, "acquire_blocking", lambda *a, **k: True)
+
+    class Claim:
+        message_id = 1
+
+    monkeypatch.setattr(dw.ds, "claim_message", lambda db, **kw: Claim())
+
+    def boom(db, claim):
+        raise ConnectionError("db down")
+    monkeypatch.setattr(dw.ds, "verify_frequency", boom)
+    rec = dw.Record(Msg("t", 0, 1, {}), {"text": "x"})
+    dw.submit_one(rec, _cand())
+    assert calls["sent"] == 0 and rec.resolved is False

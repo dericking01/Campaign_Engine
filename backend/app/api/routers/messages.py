@@ -246,6 +246,14 @@ def reconcile_message(run_id: int, message_id: int, req: ReconcileRequest, db: S
                         "THEN now() ELSE next_attempt_at END, updated_at = now() "
                         "WHERE id = :m AND campaign_run_id = :r AND status = 'FAILED_UNCONFIRMED'"),
                    {"s": new_status, "m": message_id, "r": run_id})
+    # Frequency ledger follows the evidence: confirmed acceptance is a contact;
+    # confirmed non-acceptance releases the conservative hold (a resend then
+    # needs a fresh reservation); UNRESOLVABLE keeps it counted.
+    from app.services import frequency_service as freq
+    if req.decision == "GATEWAY_CONFIRMED_SENT":
+        freq.set_state_for_message(db, run_id, message_id, "CONTACTED", only_from=("AMBIGUOUS",))
+    elif req.decision == "GATEWAY_CONFIRMED_NOT_SENT":
+        freq.set_state_for_message(db, run_id, message_id, "RELEASED", only_from=("AMBIGUOUS",))
     write_audit_log(db, actor_id=current_user.id, action="message.reconcile", entity_type="message",
                     entity_id=f"{run_id}:{message_id}", new_value={"decision": req.decision, "resend": req.resend,
                                                                    "status": new_status},

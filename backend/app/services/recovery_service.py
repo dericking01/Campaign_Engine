@@ -31,6 +31,7 @@ from app.core.logging import get_logger
 from app.observability import metrics
 from app.services import dispatch_service as ds
 from app.services import eligibility_service as elig
+from app.services import frequency_service as freq
 
 settings = get_settings()
 logger = get_logger(component="recovery")
@@ -123,6 +124,9 @@ def expire_stale_claims(db: Session, *, expiry_seconds: int | None = None, limit
             "workers": [r.claimed_by for r in rows],
         },
     )
+    # The request may have reached the gateway: the frequency reservation
+    # becomes an AMBIGUOUS contact (counted until reconciled).
+    freq.set_state_for_tokens(db, [str(r.claim_token) for r in rows], "AMBIGUOUS")
     # Conservative cooldown: the request may have reached the gateway.
     db.execute(
         text("""

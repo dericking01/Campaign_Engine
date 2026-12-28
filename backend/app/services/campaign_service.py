@@ -251,11 +251,11 @@ def generate_audience(db: Session, campaign_run_id: int) -> None:
             """),
             {"id": campaign_run_id},
         ).one()
-        keys = ("base_members", "dnd", "already_subscribed", "cooldown", "rotation_consumed", "available",
+        keys = ("base_members", "dnd", "already_subscribed", "cooldown", "frequency_cap", "rotation_consumed", "available",
                 "quota", "selected", "shortfall")
         breakdown = {
             "definition": "Per zone, each base member is counted once under the first matching rule "
-                          "(DND > ALREADY_SUBSCRIBED > COOLDOWN > ROTATION_CONSUMED); 'available' matched none. "
+                          "(DND > ALREADY_SUBSCRIBED > COOLDOWN > FREQUENCY_CAP > ROTATION_CONSUMED); 'available' matched none. "
                           "Counts are taken before selection; categories do not overlap and sum to base_members.",
             "zones": zones,
             "totals": {k: sum(z.get(k, 0) for z in zones.values()) for k in keys},

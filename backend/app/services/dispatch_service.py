@@ -46,6 +46,7 @@ from app.kafka.producer import publish_batch
 from app.models.campaigns import Campaign, CampaignRun
 from app.observability import metrics
 from app.services import eligibility_service as elig
+from app.services import frequency_service as freq
 from app.services.audit import write_audit_log
 from app.services.outbox import write_event
 
@@ -476,12 +477,19 @@ class Claim:
     attempt_number: int
     claim_token: str
     claimed_by: str
+    is_staff: bool = False
 
 
 def claim_message(db: Session, *, message_id: int, campaign_run_id: int, worker_id: str) -> Claim | None:
     """Short transaction: QUEUED -> SUBMITTING with a unique claim token,
     COMMITTED before the gateway request (D-1). Returns None if the message
-    is not claimable (already handled, cancelled, or run not RUNNING)."""
+    is not claimable (already handled, cancelled, or run not RUNNING).
+
+    The global frequency reservation (app.services.frequency_service) is
+    taken in the same transaction under a per-customer lock: a customer
+    already at the cap is never claimed - the message becomes SUPPRESSED
+    (FREQUENCY_CAP) and None is returned. Staff compliance copies are not
+    customer contacts and take no reservation."""
     token = str(uuid.uuid4())
     row = db.execute(
         text("""
@@ -492,14 +500,46 @@ def claim_message(db: Session, *, message_id: int, campaign_run_id: int, worker_
             WHERE m.campaign_run_id = :rid AND m.id = :mid
               AND r.id = m.campaign_run_id
               AND m.status = 'QUEUED' AND r.status = 'RUNNING'
-            RETURNING m.customer_msisdn, m.attempt_count
+            RETURNING m.customer_msisdn, m.attempt_count, m.channel,
+                      EXISTS (SELECT 1 FROM campaign.staff_contacts sc
+                              WHERE sc.msisdn = m.customer_msisdn AND sc.is_active) AS is_staff
         """),
         {"mid": message_id, "rid": campaign_run_id, "tok": token, "worker": worker_id},
     ).first()
-    db.commit()
     if row is None:
+        db.commit()
         return None
-    return Claim(message_id, campaign_run_id, row.customer_msisdn, row.attempt_count, token, worker_id)
+    if not row.is_staff and not freq.reserve(db, msisdn=row.customer_msisdn, campaign_run_id=campaign_run_id,
+                                             message_id=message_id, channel=row.channel, claim_token=token):
+        db.execute(
+            text("""
+                UPDATE campaign.messages
+                SET status = 'SUPPRESSED', suppression_reason = :reason, attempt_count = GREATEST(attempt_count - 1, 0),
+                    claim_token = NULL, claimed_at = NULL, claimed_by = NULL, updated_at = now()
+                WHERE campaign_run_id = :rid AND id = :mid AND claim_token = CAST(:tok AS uuid)
+            """),
+            {"rid": campaign_run_id, "mid": message_id, "tok": token, "reason": freq.REASON_FREQUENCY},
+        )
+        write_event(
+            db,
+            aggregate_type="campaign_run",
+            aggregate_id=str(campaign_run_id),
+            event_type="message.batch_outcome",
+            payload={"campaign_run_id": campaign_run_id, "status": "SUPPRESSED", "count": 1,
+                     "reason": freq.REASON_FREQUENCY},
+            kafka_topic="campaign.message-events",
+            kafka_key=str(campaign_run_id),
+        )
+        db.commit()
+        return None
+    db.commit()
+    return Claim(message_id, campaign_run_id, row.customer_msisdn, row.attempt_count, token, worker_id,
+                 bool(row.is_staff))
+
+
+def verify_frequency(db: Session, claim: Claim) -> bool:
+    """Final re-check immediately before the gateway request."""
+    return claim.is_staff or freq.verify_reservation(db, msisdn=claim.customer_msisdn, claim_token=claim.claim_token)
 
 
 def release_claim(db: Session, claim: Claim) -> bool:
@@ -518,6 +558,8 @@ def release_claim(db: Session, claim: Claim) -> bool:
         """),
         {"rid": claim.campaign_run_id, "mid": claim.message_id, "tok": claim.claim_token},
     ).rowcount
+    if n == 1:
+        freq.set_state(db, claim.claim_token, "RELEASED")  # never sent: not a contact
     db.commit()
     return n == 1
 
@@ -551,6 +593,12 @@ _ATTEMPT_OUTCOME = {
     DispatchOutcome.FAILED_TRANSIENT: "FAILED",
     DispatchOutcome.FAILED_UNCONFIRMED: "AMBIGUOUS",
 }
+
+
+# Ledger state after an outcome: accepted and ambiguous submissions count;
+# a gateway rejection or a transient refusal (retried later under a new
+# reservation) establishes non-submission and releases it.
+_LEDGER_STATE = {"SENT": "CONTACTED", "FAILED_UNCONFIRMED": "AMBIGUOUS", "DEAD": "RELEASED", "RETRYING": "RELEASED"}
 
 
 def decide_status(outcome: DispatchOutcome, attempt_number: int, max_attempts_: int) -> tuple[str, int | None]:
@@ -649,12 +697,19 @@ def record_outcome(
         },
     )
     if stale:
+        # Recovery already resolved this claim (AMBIGUOUS in the ledger). A late
+        # acceptance confirms the contact; a late failure keeps the conservative
+        # AMBIGUOUS hold (the recovery decision stands).
+        if new_status == "SENT":
+            freq.set_state(db, claim.claim_token, "CONTACTED", only_from=("RESERVED", "AMBIGUOUS"))
         db.commit()
         logger.warning("dispatch.stale_outcome_ignored", message_id=claim.message_id,
                        campaign_run_id=claim.campaign_run_id, detail=result.detail.value)
         metrics.incr("dispatch:stale_outcomes")
         return None
 
+    if not claim.is_staff:
+        freq.set_state(db, claim.claim_token, _LEDGER_STATE[new_status])
     if new_status in CONTACTED_STATUSES and not is_staff:
         record_cooldown(
             db, msisdn=claim.customer_msisdn, category=elig.cooldown_category(cooldown_category), days=cooldown_days,
