@@ -73,6 +73,42 @@ CREATE TABLE provider.provider_impressions (
 CREATE INDEX idx_provider_impressions_provider_id ON provider.provider_impressions (provider_id);
 CREATE INDEX idx_provider_impressions_viewed_at ON provider.provider_impressions (viewed_at);
 
+-- Campaign Intelligence sources (structure mirrors production as verified
+-- 2026-12-28; only the columns the engine reads, plus their real types).
+CREATE TABLE subscription.opt_in_logs (
+  id bigserial PRIMARY KEY, msisdn varchar, product_id varchar, plan_code varchar, status varchar,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE subscription.churn_logs (
+  id bigserial PRIMARY KEY, customer_msisdn varchar, churn_type varchar, plan_codes varchar[], status varchar,
+  channel varchar, created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE subscription.subscription_usages (
+  id bigserial PRIMARY KEY, msisdn varchar, plan_code varchar, unit varchar, usage_date date, amount_used int,
+  created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE SCHEMA billing;
+CREATE TABLE billing.icg_payments (
+  id bigserial PRIMARY KEY, msisdn varchar, plan_code varchar, amount double precision, status varchar,
+  is_fallback_charge boolean DEFAULT false, payment_channel varchar,
+  created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at timestamp
+);
+CREATE INDEX idx_icg_payments_status ON billing.icg_payments (status);
+CREATE TABLE chat.incoming_sms_logs (
+  id bigserial PRIMARY KEY, msisdn varchar, extra jsonb, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_incoming_sms_logs_created_at ON chat.incoming_sms_logs (created_at);
+CREATE SCHEMA customer;
+CREATE TABLE customer.customers (
+  id bigserial PRIMARY KEY, msisdn varchar, language varchar, dnd_enabled boolean DEFAULT false, source varchar,
+  created_at timestamp DEFAULT CURRENT_TIMESTAMP, updated_at timestamp
+);
+CREATE INDEX idx_customers_dnd ON customer.customers (dnd_enabled);
+CREATE TABLE customer.blacklists (
+  id bigserial PRIMARY KEY, msisdn varchar, source varchar, reason varchar, active boolean DEFAULT true,
+  created_at timestamp DEFAULT CURRENT_TIMESTAMP, removed_at timestamp
+);
+
 -- Grants: identical to deploy/scripts/bootstrap_db.sh (read-only outside campaign).
 GRANT USAGE ON SCHEMA subscription TO campaign_app;
 GRANT SELECT ON subscription.subscribers TO campaign_app;
@@ -81,6 +117,12 @@ GRANT SELECT ON chat.chat_history TO campaign_app;
 GRANT USAGE ON SCHEMA provider TO campaign_app;
 GRANT SELECT ON provider.provider_appearances TO campaign_app;
 GRANT SELECT ON provider.provider_impressions TO campaign_app;
+GRANT SELECT ON subscription.opt_in_logs, subscription.churn_logs, subscription.subscription_usages TO campaign_app;
+GRANT SELECT ON chat.incoming_sms_logs TO campaign_app;
+GRANT USAGE ON SCHEMA billing TO campaign_app;
+GRANT SELECT ON billing.icg_payments TO campaign_app;
+GRANT USAGE ON SCHEMA customer TO campaign_app;
+GRANT SELECT ON customer.customers, customer.blacklists TO campaign_app;
 ALTER DEFAULT PRIVILEGES FOR ROLE campaign_app IN SCHEMA campaign GRANT ALL ON TABLES TO campaign_app;
 SQL
 echo "staging init: campaign_app (least privilege) + mirrored external schemas created"
