@@ -89,7 +89,7 @@ def main() -> int:
                 """INSERT INTO campaign.cooldown_state
                        (customer_msisdn, campaign_category, cooldown_until, last_campaign_run_id,
                         last_channel, last_outcome, updated_at)
-                   SELECT DISTINCT msisdn, %s, %s, NULL, %s, 'LEGACY_SENT', now() FROM legacy_contacts
+                   SELECT DISTINCT msisdn, %s, %s, NULL::bigint, %s, 'LEGACY_SENT', now() FROM legacy_contacts
                    ON CONFLICT (customer_msisdn, campaign_category) DO UPDATE
                    SET cooldown_until = GREATEST(campaign.cooldown_state.cooldown_until, EXCLUDED.cooldown_until),
                        last_channel = CASE WHEN EXCLUDED.cooldown_until >= campaign.cooldown_state.cooldown_until
