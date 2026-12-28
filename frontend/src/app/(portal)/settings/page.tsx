@@ -1,79 +1,62 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import { Pencil, RefreshCw, Zap } from "lucide-react";
-import { api, ApiError } from "@/services/api";
+import { api } from "@/services/api";
 import { useAuth } from "@/features/auth/AuthProvider";
 import type { ChannelConfigItem } from "@/types";
 import { ZonesCard } from "@/features/settings/ZonesCard";
 import { OperationsCard } from "@/features/settings/OperationsCard";
 import { PageHeader } from "@/components/PageHeader";
-import {
-  Alert,
-  Button,
-  Card,
-  CardHeader,
-  EmptyState,
-  Input,
-  Table,
-  TBody,
-  TD,
-  TH,
-  THead,
-  TR,
-} from "@/components/ui";
+import { Button, Card, CardHeader, DataTable, EmptyState, ErrorState, Input, useConfirm, useToast } from "@/components/ui";
+import { errorMessage, useResource } from "@/lib/hooks";
+import { fmtNumber } from "@/lib/format";
 
 export default function SettingsPage() {
   const { can } = useAuth();
-  const [channels, setChannels] = useState<ChannelConfigItem[] | null>(null);
+  const toast = useToast();
+  const confirm = useConfirm();
+  const canConfigure = can("system:configure");
+  const channels = useResource<ChannelConfigItem[]>(() => api.channels(), []);
   const [editingChannel, setEditingChannel] = useState<string | null>(null);
   const [editSenderId, setEditSenderId] = useState("");
-  const [channelMessage, setChannelMessage] = useState<{ text: string; tone: "success" | "error" } | null>(null);
+  const [savingChannel, setSavingChannel] = useState(false);
   const [productCode, setProductCode] = useState("AFYACALL_SUBSCRIBER");
   const [syncing, setSyncing] = useState(false);
-  const [syncMessage, setSyncMessage] = useState<string | null>(null);
-  const [syncOk, setSyncOk] = useState(true);
+  const [lastSync, setLastSync] = useState<string | null>(null);
 
-  const refreshChannels = useCallback(() => {
-    api.channels().then(setChannels).catch(() => setChannels([]));
-  }, []);
-
-  useEffect(() => {
-    refreshChannels();
-  }, [refreshChannels]);
-
-  function startEditChannel(c: ChannelConfigItem) {
-    setEditingChannel(c.channel);
-    setEditSenderId(c.sender_id);
-    setChannelMessage(null);
-  }
-
-  async function onSaveChannelSenderId(channel: string) {
+  async function onSaveChannelSenderId(c: ChannelConfigItem) {
+    const next = editSenderId.trim();
+    if (!next) return toast.warning("Sender ID cannot be empty");
+    if (next === c.sender_id) return setEditingChannel(null);
+    const ok = await confirm({
+      title: `Change the ${c.channel} sender ID?`,
+      description: `Every ${c.channel} message from campaigns without their own override will show "${next}" instead of "${c.sender_id}".`,
+      confirmLabel: "Change sender ID",
+    });
+    if (ok === null) return;
+    setSavingChannel(true);
     try {
-      await api.updateChannelSenderId(channel, editSenderId.trim());
+      await api.updateChannelSenderId(c.channel, next);
       setEditingChannel(null);
-      setChannelMessage({ text: `Default sender ID for ${channel} updated to "${editSenderId.trim()}".`, tone: "success" });
-      refreshChannels();
+      toast.success(`${c.channel} sender ID updated`, `Default is now "${next}".`);
+      channels.reload();
     } catch (err) {
-      setChannelMessage({
-        text: err instanceof ApiError ? err.message : "Could not update sender ID",
-        tone: "error",
-      });
+      toast.error("Could not update sender ID", errorMessage(err));
+    } finally {
+      setSavingChannel(false);
     }
   }
 
   async function onSync() {
     setSyncing(true);
-    setSyncMessage(null);
     try {
-      const result = await api.syncSubscriptions(productCode);
-      setSyncOk(true);
-      setSyncMessage(
-        `Synced "${result.product_code}": ${result.upserted.toLocaleString()} upserted, ${result.unsubscribed.toLocaleString()} flagged unsubscribed.`
-      );
+      const result = await api.syncSubscriptions(productCode.trim());
+      const text = `${fmtNumber(result.upserted)} upserted, ${fmtNumber(result.unsubscribed)} flagged unsubscribed.`;
+      setLastSync(`Last sync of ${result.product_code}: ${text}`);
+      toast.success(`Synced ${result.product_code}`, text);
     } catch (err) {
-      setSyncOk(false);
-      setSyncMessage(err instanceof ApiError ? err.message : "Sync failed");
+      toast.error("Sync failed", errorMessage(err));
     } finally {
       setSyncing(false);
     }
@@ -81,101 +64,123 @@ export default function SettingsPage() {
 
   return (
     <>
-      <PageHeader title="System Configuration" description="Zones, channel gateway allocation and subscriber sync." />
+      <PageHeader
+        eyebrow="Administration"
+        title="Settings & Operations"
+        description="Kill switches and campaign hours, zones, channel sender IDs and gateway allocation, and subscriber sync."
+      />
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-        <ZonesCard canConfigure={can("system:configure")} />
-        <OperationsCard canConfigure={can("system:configure")} />
+        <OperationsCard canConfigure={canConfigure} />
+        <ZonesCard canConfigure={canConfigure} />
 
-        <Card>
-          <CardHeader
-            title="Subscriber sync"
-            description="Set-based sync of customer_subscription_state against the live subscription.subscribers table — never a per-row or in-memory diff."
-          />
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-            <div className="flex-1">
-              <Input
-                label="Product code"
-                value={productCode}
-                onChange={(e) => setProductCode(e.target.value)}
+        <div className="flex flex-col gap-5">
+          <Card padded={false}>
+            <div className="p-5 pb-0 sm:p-6 sm:pb-0">
+              <CardHeader
+                icon={<Zap />}
+                title="Channels & sender IDs"
+                description="Default sender ID per channel (a campaign can still override it) and its share of the global TPS ceiling."
               />
             </div>
-            <Button onClick={onSync} loading={syncing} icon={<RefreshCw />} disabled={!can("system:configure")}>
-              {syncing ? "Syncing" : "Run Sync"}
-            </Button>
-          </div>
-          {syncMessage && (
-            <Alert tone={syncOk ? "success" : "error"} className="mt-4">
-              {syncMessage}
-            </Alert>
-          )}
-        </Card>
-
-        <Card padded={false}>
-          <div className="p-6 pb-0">
-            <CardHeader
-              title="Channels &amp; sender IDs"
-              description="Default sender ID per channel (a campaign can still override this) and its share of the global 200 TPS ceiling."
-            />
-          </div>
-          {channelMessage && (
-            <div className="px-6">
-              <Alert tone={channelMessage.tone === "success" ? "success" : "error"} className="mb-4">
-                {channelMessage.text}
-              </Alert>
+            <div className="border-t border-line">
+              {channels.error && !channels.data ? (
+                <ErrorState error={channels.error} onRetry={channels.reload} compact />
+              ) : (
+                <DataTable<ChannelConfigItem>
+                  id="channels"
+                  data={channels.data}
+                  loading={channels.loading}
+                  rowKey={(c) => c.channel}
+                  dense
+                  searchable={false}
+                  empty={<EmptyState icon={<Zap />} title="No channels configured" compact />}
+                  columns={[
+                    { id: "channel", header: "Channel", accessor: (c) => c.channel, cell: (c) => <span className="font-medium">{c.channel}</span> },
+                    {
+                      id: "sender",
+                      header: "Default sender ID",
+                      accessor: (c) => c.sender_id,
+                      cell: (c) =>
+                        editingChannel === c.channel ? (
+                          <Input
+                            size="sm"
+                            aria-label={`${c.channel} sender ID`}
+                            value={editSenderId}
+                            autoFocus
+                            onChange={(e) => setEditSenderId(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") onSaveChannelSenderId(c);
+                              if (e.key === "Escape") setEditingChannel(null);
+                            }}
+                          />
+                        ) : (
+                          <span className="font-mono text-[12.5px]">{c.sender_id}</span>
+                        ),
+                    },
+                    { id: "tps", header: "TPS", align: "right", accessor: (c) => c.tps_allocation, cell: (c) => <span className="text-ink-muted">{c.tps_allocation} TPS</span> },
+                    ...(canConfigure
+                      ? [
+                          {
+                            id: "actions",
+                            header: <span className="sr-only">Actions</span>,
+                            menuLabel: "Actions",
+                            hideable: false,
+                            align: "right" as const,
+                            cell: (c: ChannelConfigItem) =>
+                              editingChannel === c.channel ? (
+                                <div className="flex justify-end gap-1.5">
+                                  <Button size="xs" loading={savingChannel} onClick={() => onSaveChannelSenderId(c)}>
+                                    Save
+                                  </Button>
+                                  <Button size="xs" variant="ghost" onClick={() => setEditingChannel(null)}>
+                                    Discard
+                                  </Button>
+                                </div>
+                              ) : (
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  icon={<Pencil />}
+                                  aria-label={`Edit ${c.channel} sender ID`}
+                                  onClick={() => {
+                                    setEditingChannel(c.channel);
+                                    setEditSenderId(c.sender_id);
+                                  }}
+                                >
+                                  Edit
+                                </Button>
+                              ),
+                          },
+                        ]
+                      : []),
+                  ]}
+                />
+              )}
             </div>
-          )}
-          {!channels ? (
-            <div className="px-6 pb-6 text-[13.5px] text-ink-muted">Loading...</div>
-          ) : channels.length === 0 ? (
-            <EmptyState icon={<Zap />} title="No channels configured" />
-          ) : (
-            <Table>
-              <THead>
-                <TR>
-                  <TH>Channel</TH>
-                  <TH>Default sender ID</TH>
-                  <TH>TPS allocation</TH>
-                  <TH />
-                </TR>
-              </THead>
-              <TBody>
-                {channels.map((c) => (
-                  <TR key={c.channel}>
-                    <TD className="font-medium">{c.channel}</TD>
-                    <TD>
-                      {editingChannel === c.channel ? (
-                        <Input value={editSenderId} onChange={(e) => setEditSenderId(e.target.value)} />
-                      ) : (
-                        <span className="font-mono text-[13px]">{c.sender_id}</span>
-                      )}
-                    </TD>
-                    <TD className="text-ink-muted">{c.tps_allocation} TPS</TD>
-                    <TD>
-                      {editingChannel === c.channel ? (
-                        <div className="flex justify-end gap-2">
-                          <Button size="sm" onClick={() => onSaveChannelSenderId(c.channel)}>
-                            Save
-                          </Button>
-                          <Button size="sm" variant="ghost" onClick={() => setEditingChannel(null)}>
-                            Cancel
-                          </Button>
-                        </div>
-                      ) : can("system:configure") ? (
-                        <div className="flex justify-end">
-                          <Button size="sm" variant="ghost" icon={<Pencil />} onClick={() => startEditChannel(c)}>
-                            Edit
-                          </Button>
-                        </div>
-                      ) : null}
-                    </TD>
-                  </TR>
-                ))}
-              </TBody>
-            </Table>
-          )}
-        </Card>
+          </Card>
 
+          <Card>
+            <CardHeader
+              icon={<RefreshCw />}
+              title="Subscriber sync"
+              description="Set-based sync of customer_subscription_state against the live subscription.subscribers table — never a per-row or in-memory diff."
+            />
+            <form
+              className="flex flex-col gap-3 sm:flex-row sm:items-end"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (productCode.trim()) onSync();
+              }}
+            >
+              <Input label="Product code" size="sm" value={productCode} onChange={(e) => setProductCode(e.target.value)} />
+              <Button type="submit" size="sm" loading={syncing} icon={<RefreshCw />} disabled={!canConfigure || !productCode.trim()}>
+                {syncing ? "Syncing" : "Run sync"}
+              </Button>
+            </form>
+            {lastSync && <p className="mt-3 text-[12.5px] text-ink-muted">{lastSync}</p>}
+          </Card>
+        </div>
       </div>
     </>
   );
