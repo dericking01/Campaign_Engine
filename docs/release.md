@@ -69,7 +69,7 @@ CRITICAL alerts; `select count(*) from campaign.campaign_runs where status in
 | 17 | Legacy runner not retired | owner decision after rollout |
 | 18 | Production Docker log rotation (unbounded today, Phase 1 P1-7) | recommended |
 
-## 5. Campaign Intelligence v1.0 upgrade (0015 → 0018)
+## 5. Campaign Intelligence v1.0 upgrade (0015 → 0019)
 
 The upgrade is additive and touches the `campaign` schema only. The switches stay as they are (OFF). Nothing
 activates automatically: plans start as DRAFT, and existing campaigns keep their approvals, because the
@@ -79,9 +79,10 @@ strategy keys enter the approval hash only when they differ from their defaults.
 2. `docker compose build && docker compose run --rm migrate && docker compose up -d`.
    * 0016 seeds the frequency ledger: engine contacts from the last 168 h, plus one weight-2 hold per MSISDN
      that still has a legacy cooldown.
-   * 0017 and 0018 create empty tables.
+   * 0017, 0018 and 0019 create empty tables. 0019 also removes the rc1 system consent DND list if one
+     exists; operator-managed DND lists are untouched.
 3. Verify:
-   * `alembic current` = `0018`
+   * `alembic current` = `0019`
    * `select count(*), min(contacted_at) from campaign.contact_frequency where source='LEGACY_IMPORT'`
      matches the MSISDNs that still have a legacy cooldown
    * worker-analytics logs `analytics.refresh` without failures within 10 min

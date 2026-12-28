@@ -895,7 +895,13 @@ executes it.
 * Contacted, accepted, attributed and causal results are kept separate. Causal results come only from A/B
   experiments: intention-to-treat against holdout or control, with Wilson CIs and a Bonferroni-corrected
   z-test. INSUFFICIENT_DATA is returned below 200 per arm or 20 conversions.
-* No delivery-report or SMS-cost data exists, so both are reported unavailable.
+* SENT means accepted by the gateway, never delivered or read: DLRs are disabled at the SMSC and the
+  engine has no DLR consumer, callback, polling or table. Attribution starts at the send and needs no reply.
+* Post-campaign churn is measured on the subscriber cohort at send: `contact_subscriptions` (0019) records,
+  when a run starts dispatching, the products each about-to-be-messaged customer is subscribed to. Churn is
+  attributed by last touch and broken down by product, churn type, day after send, variant, template and zone,
+  with 1/3/7-day horizons, net movement and reactivations. It is post-campaign, not causal.
+* No SMS-cost data exists, so cost and ROI are reported unavailable. Revenue is gross (no refunds recorded).
 * Exports require `reports:export`. No MSISDN is ever returned.
 
 **New alerts:** `frequency_cap_violation` (sent at once), `scheduled_execution_missed`,
