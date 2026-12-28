@@ -221,9 +221,10 @@ def customer(db: Session, msisdn: str) -> dict:
     }
 
 
-def prune(db: Session, *, keep_days: int = 14, batch: int = 50_000) -> int:
-    """Deletes ledger rows long past the window (bounded batches). Message
-    and attempt history (the audit evidence) is untouched."""
+def prune(db: Session, *, keep_days: int = 31, batch: int = 50_000) -> int:
+    """Deletes ledger rows long past the window (bounded batches). Kept 31
+    days: confirmed contacts also serve last-touch attribution (window up to
+    30 days). Message and attempt history (the audit evidence) is untouched."""
     n = db.execute(text("""
         DELETE FROM campaign.contact_frequency WHERE id IN (
             SELECT id FROM campaign.contact_frequency
