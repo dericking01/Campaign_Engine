@@ -14,13 +14,23 @@ from .test_upgrade_backfill import legacy_run
 MIGRATION = Path(__file__).resolve().parents[2] / "migrations/versions/0016_frequency_cap.py"
 
 
-def run_migration():
-    spec = importlib.util.spec_from_file_location("m0016", MIGRATION)
+def _load(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
+
+
+def run_migration():
+    """Re-runs 0016's upgrade on the head schema, then restores the head
+    suppression-reason constraint (0016 sets its own, narrower list)."""
+    mod = _load(MIGRATION, "m0016")
+    head = _load(MIGRATION.with_name("0017_templates_strategy_planner.py"), "m0017")
     with engine.begin() as conn:
-        mod.op = type("Op", (), {"execute": staticmethod(lambda sql: conn.execute(text(sql)))})
+        op = type("Op", (), {"execute": staticmethod(lambda sql: conn.execute(text(sql)))})
+        mod.op = head.op = op
         mod.upgrade()
+        head._reason_check(head.REASONS_AFTER)
 
 
 def test_ledger_backfill(db):
