@@ -42,6 +42,33 @@ import type {
   ZoneCandidates,
   ZoneConfig,
   ZoneSeedResult,
+  AudienceAttribute,
+  CampaignPlan,
+  CampaignVariant,
+  CampaignVariantInput,
+  FrequencyCustomer,
+  FrequencySummary,
+  IntelCampaignDetail,
+  IntelCampaigns,
+  IntelExperiment,
+  IntelFilters,
+  IntelGroupBy,
+  IntelMessages,
+  IntelOverview,
+  MessageTemplate,
+  Occurrence,
+  PlanEntry,
+  PlanEntryPayload,
+  PlannerCalendar,
+  PlanPayload,
+  TemplateAnalysis,
+  TemplateCreatePayload,
+  TemplatePreview,
+  TemplateUpdatePayload,
+  TemplateUsage,
+  TemplateVariableDef,
+  TemplateVersion,
+  VariantPreview,
 } from "@/types";
 
 const API_PREFIX = "/api/v1";
@@ -98,6 +125,17 @@ export async function downloadFile(path: string, filename: string): Promise<void
   a.download = filename;
   a.click();
   URL.revokeObjectURL(url);
+}
+
+/** Builds "?a=1&b=2" from defined, non-empty values ("" when none). */
+export function qs(params: Record<string, string | number | boolean | null | undefined>): string {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === null || v === "") continue;
+    p.set(k, String(v));
+  }
+  const str = p.toString();
+  return str ? `?${str}` : "";
 }
 
 export const api = {
@@ -387,9 +425,73 @@ export const api = {
     apiFetch<{ automation_clock: string }>("/system/automation/clock-offset", json("PUT", { offset_seconds: offsetSeconds })),
   automationTick: () => apiFetch<Record<string, unknown>>("/system/automation/tick", json("POST")),
   automationExecutions: (limit = 100) => apiFetch<ScheduleExecution[]>(`/system/automation/executions?limit=${limit}`),
-  alerts: (includeResolved = false) => apiFetch<AlertItem[]>(`/system/alerts?include_resolved=${includeResolved}`),
+  alerts: (includeResolved = false, limit?: number) =>
+    apiFetch<AlertItem[]>(`/system/alerts${qs({ include_resolved: includeResolved, limit })}`),
   toggleDndList: (id: number, action: "activate" | "deactivate", reason: string, deactivateOthers = false) =>
     apiFetch<{ is_active: boolean }>(`/dnd/lists/${id}/${action}`, json("POST", { reason, deactivate_other_versions: deactivateOthers })),
+
+  // --- Campaign Intelligence v1 -------------------------------------------
+
+  // Message templates
+  templates: (f: { status?: string; channel?: string; language?: string; q?: string } = {}) =>
+    apiFetch<MessageTemplate[]>(`/templates${qs(f)}`),
+  template: (id: number) => apiFetch<MessageTemplate>(`/templates/${id}`),
+  createTemplate: (body: TemplateCreatePayload) => apiFetch<MessageTemplate>("/templates", json("POST", body)),
+  updateTemplate: (id: number, body: TemplateUpdatePayload) => apiFetch<MessageTemplate>(`/templates/${id}`, json("PUT", body)),
+  templateVersions: (id: number) => apiFetch<TemplateVersion[]>(`/templates/${id}/versions`),
+  approveTemplate: (id: number) => apiFetch<MessageTemplate>(`/templates/${id}/approve`, json("POST")),
+  archiveTemplate: (id: number) => apiFetch<MessageTemplate>(`/templates/${id}/archive`, json("POST")),
+  duplicateTemplate: (id: number, name?: string) =>
+    apiFetch<MessageTemplate>(`/templates/${id}/duplicate`, json("POST", name ? { name } : {})),
+  analyzeTemplate: (body: string) => apiFetch<TemplateAnalysis>("/templates/analyze", json("POST", { body })),
+  previewTemplate: (id: number, variables?: Record<string, string>) =>
+    apiFetch<TemplatePreview>(`/templates/${id}/preview`, json("POST", variables ? { variables } : {})),
+  templateUsage: (id: number) => apiFetch<TemplateUsage>(`/templates/${id}/usage`),
+  templateVariables: () => apiFetch<TemplateVariableDef[]>("/templates/variables"),
+
+  // Campaign strategy
+  campaignVariants: (campaignId: number) => apiFetch<CampaignVariant[]>(`/campaigns/${campaignId}/variants`),
+  saveCampaignVariants: (campaignId: number, variants: CampaignVariantInput[]) =>
+    apiFetch<CampaignVariant[]>(`/campaigns/${campaignId}/variants`, json("PUT", variants)),
+  previewCampaignVariants: (campaignId: number) => apiFetch<VariantPreview>(`/campaigns/${campaignId}/variants/preview`),
+  audienceAttributes: () => apiFetch<AudienceAttribute[]>("/audience/attributes"),
+
+  // Planner
+  plans: () => apiFetch<CampaignPlan[]>("/plans"),
+  plan: (id: number) => apiFetch<{ plan: CampaignPlan; entries: PlanEntry[] }>(`/plans/${id}`),
+  createPlan: (body: PlanPayload) => apiFetch<CampaignPlan>("/plans", json("POST", body)),
+  updatePlan: (id: number, body: Partial<PlanPayload>) => apiFetch<CampaignPlan>(`/plans/${id}`, json("PUT", body)),
+  addPlanEntry: (id: number, entry: PlanEntryPayload) => apiFetch<PlanEntry>(`/plans/${id}/entries`, json("POST", entry)),
+  updatePlanEntry: (id: number, entryId: number, entry: Partial<PlanEntryPayload>) =>
+    apiFetch<PlanEntry>(`/plans/${id}/entries/${entryId}`, json("PUT", entry)),
+  deletePlanEntry: (id: number, entryId: number) =>
+    apiFetch<{ ok: boolean }>(`/plans/${id}/entries/${entryId}`, { method: "DELETE" }),
+  approvePlan: (id: number) => apiFetch<CampaignPlan>(`/plans/${id}/approve`, json("POST")),
+  planAction: (id: number, action: "pause" | "resume" | "cancel") => apiFetch<CampaignPlan>(`/plans/${id}/${action}`, json("POST")),
+  duplicatePlan: (id: number, body: { name: string; start_date?: string }) =>
+    apiFetch<CampaignPlan>(`/plans/${id}/duplicate`, json("POST", body)),
+  plannerCalendar: (from: string, to: string) => apiFetch<PlannerCalendar>(`/planner/calendar${qs({ from, to })}`),
+  planExecutions: (id: number, from?: string, to?: string) => apiFetch<Occurrence[]>(`/plans/${id}/executions${qs({ from, to })}`),
+
+  // Frequency protection
+  frequencySummary: () => apiFetch<FrequencySummary>("/frequency/summary"),
+  frequencyCustomer: (msisdn: string) => apiFetch<FrequencyCustomer>(`/frequency/customers/${encodeURIComponent(msisdn)}`),
+
+  // Campaign Intelligence (analytics)
+  intelOverview: (f: IntelFilters) => apiFetch<IntelOverview>(`/intelligence/overview${qs({ ...f })}`),
+  intelCampaigns: (f: IntelFilters) => apiFetch<IntelCampaigns>(`/intelligence/campaigns${qs({ ...f })}`),
+  intelCampaign: (campaignId: number, f: IntelFilters) =>
+    apiFetch<IntelCampaignDetail>(`/intelligence/campaigns/${campaignId}${qs({ ...f })}`),
+  intelMessages: (groupBy: IntelGroupBy, f: IntelFilters) =>
+    apiFetch<IntelMessages>(`/intelligence/messages${qs({ ...f, group_by: groupBy })}`),
+  intelExperiment: (campaignId: number, f: IntelFilters) =>
+    apiFetch<IntelExperiment>(`/intelligence/experiments/${campaignId}${qs({ ...f })}`),
+  /** CSV export of any intelligence list endpoint (format=csv). */
+  intelExport: (path: string, f: Record<string, string | number | undefined>, filename: string) =>
+    downloadFile(`${path}${qs({ ...f, format: "csv" })}`, filename),
+
+  // Alerts
+  evaluateAlerts: () => apiFetch<Record<string, unknown>>("/system/alerts/evaluate", json("POST")),
 
   previewEligibility: (baseVersionId: number, excludedProductCodes: string[]) =>
     apiFetch<EligibilityPreview>("/audience/preview", {

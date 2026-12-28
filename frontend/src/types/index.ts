@@ -40,6 +40,13 @@ export interface CampaignSummary {
   approval_status?: "PENDING_APPROVAL" | "APPROVED" | "REJECTED";
   automation_enabled?: boolean;
   archived_at?: string | null;
+  // Campaign Intelligence v1 strategy fields (optional until the backend ships them).
+  campaign_type?: CampaignType;
+  intent?: CampaignIntent;
+  subscriber_policy?: SubscriberPolicy;
+  lifecycle_segment?: LifecycleSegment | null;
+  ab_config?: AbConfig | null;
+  series_config?: SeriesConfig | null;
 }
 
 export interface ZoneAllocationInput {
@@ -64,6 +71,12 @@ export interface CreateCampaignPayload {
   sender_id?: string;
   include_staff_notifications: boolean;
   channel_messages?: Record<string, string>;
+  campaign_type?: CampaignType;
+  intent?: CampaignIntent;
+  subscriber_policy?: SubscriberPolicy;
+  lifecycle_segment?: LifecycleSegment | null;
+  ab_config?: AbConfig | null;
+  series_config?: SeriesConfig | null;
 }
 
 export interface CampaignRun {
@@ -117,6 +130,8 @@ export interface EligibilityPreview {
   dnd_excluded: number;
   subscriber_excluded: number;
   cooldown_excluded: number;
+  /** Campaign Intelligence v1: excluded by the 2-per-168h frequency cap. */
+  frequency_excluded?: number;
   final_eligible: number;
   zone_breakdown: Record<string, number>;
 }
@@ -411,12 +426,18 @@ export interface UnconfirmedItem {
 
 export interface AlertItem {
   id: number;
+  /** e.g. frequency_cap_violation, scheduled_execution_missed,
+   * variant_assignment_mismatch, analytics_refresh_failing,
+   * attribution_inconsistency, plus the existing operational keys. */
   alert_key: string;
   severity: "WARNING" | "CRITICAL";
   summary: string;
+  detail?: Record<string, unknown> | string | null;
   first_seen_at: string;
   last_seen_at: string;
   resolved_at?: string | null;
+  notified_at?: string | null;
+  recovery_notified_at?: string | null;
 }
 
 export interface CampaignHours {
@@ -468,4 +489,433 @@ export interface ImportProfile {
   encoding: string;
   by_header: Record<string, string>;
   by_position: Record<string, number>;
+}
+
+// ===========================================================================
+// Campaign Intelligence v1 contracts (templates, strategy, planner,
+// frequency protection, analytics). All under /api/v1.
+// ===========================================================================
+
+export type Channel = "SMS" | "IVR" | "DOCTOR";
+export type CampaignType = "GENERAL" | "SMART" | "AB" | "LIFECYCLE" | "SERIES";
+export type CampaignIntent = "ACQUISITION" | "ENGAGEMENT" | "RETENTION" | "REACTIVATION" | "PROMOTION" | "AWARENESS";
+export type SubscriberPolicy = "EXCLUDE_SUBSCRIBED" | "TARGET_ACTIVE_SUBSCRIBERS";
+export type LifecycleSegment = "NEW" | "ACTIVE" | "INACTIVE" | "FORMER" | "RECENTLY_ACTIVATED";
+
+export const CAMPAIGN_TYPES: CampaignType[] = ["GENERAL", "SMART", "AB", "LIFECYCLE", "SERIES"];
+export const CAMPAIGN_INTENTS: CampaignIntent[] = ["ACQUISITION", "ENGAGEMENT", "RETENTION", "REACTIVATION", "PROMOTION", "AWARENESS"];
+export const SUBSCRIBER_POLICIES: SubscriberPolicy[] = ["EXCLUDE_SUBSCRIBED", "TARGET_ACTIVE_SUBSCRIBERS"];
+export const LIFECYCLE_SEGMENTS: LifecycleSegment[] = ["NEW", "ACTIVE", "INACTIVE", "FORMER", "RECENTLY_ACTIVATED"];
+
+export interface AbConfig {
+  /** Percent of the audience held out as control, 0-50. */
+  holdout_pct: number;
+}
+export interface SeriesConfig {
+  step_gap_days: number;
+}
+
+// --- Message templates -----------------------------------------------------
+
+export type TemplateStatus = "DRAFT" | "APPROVED" | "ARCHIVED";
+export type TemplateLanguage = "sw" | "en";
+
+export interface TemplateAnalysis {
+  encoding: "GSM7" | "UCS2";
+  characters: number;
+  segments: number;
+  per_segment_limit: number;
+  non_gsm_chars: string[];
+  variables: string[];
+  single_segment: boolean;
+}
+
+export interface TemplateVersion {
+  id: number;
+  version: number;
+  body: string;
+  /** variable name -> fallback text */
+  variables: Record<string, string>;
+  analysis: TemplateAnalysis;
+  created_at: string;
+  created_by_name: string | null;
+}
+
+export interface MessageTemplate {
+  id: number;
+  name: string;
+  channel: Channel;
+  category: string | null;
+  product_code: string | null;
+  campaign_type: CampaignType | null;
+  language: TemplateLanguage;
+  status: TemplateStatus;
+  current_version: TemplateVersion;
+  usage_count: number;
+  created_at: string;
+  updated_at: string;
+  approved_at: string | null;
+  approved_by_name: string | null;
+}
+
+export interface TemplateCreatePayload {
+  name: string;
+  channel: Channel;
+  category?: string | null;
+  product_code?: string | null;
+  campaign_type?: CampaignType | null;
+  language: TemplateLanguage;
+  body: string;
+  variables?: Record<string, string>;
+}
+
+export type TemplateUpdatePayload = Partial<Omit<TemplateCreatePayload, "channel">>;
+
+export interface TemplateVariableDef {
+  name: string;
+  description: string;
+  example: string;
+}
+
+export interface TemplatePreview {
+  text: string;
+  analysis: TemplateAnalysis;
+}
+
+export interface TemplateUsage {
+  campaigns: { campaign_id: number; campaign_name: string; variant_key: string | null; template_version: number }[];
+  runs: number;
+  contacted: number;
+}
+
+// --- Campaign strategy / variants -----------------------------------------
+
+export type ConditionOp = "eq" | "neq" | "in" | "not_in" | "between" | "is_null" | "not_null";
+
+export interface VariantCondition {
+  attribute: string;
+  op: ConditionOp;
+  value: unknown;
+}
+
+export interface CampaignVariant {
+  key: string;
+  channel: Channel;
+  template_id: number | null;
+  template_version_id: number | null;
+  /** derived (server) */
+  template_name?: string | null;
+  /** derived (server) */
+  body_preview?: string | null;
+  /** lower = evaluated first */
+  priority: number;
+  /** A/B traffic share, percent */
+  weight: number;
+  is_fallback: boolean;
+  is_control: boolean;
+  series_step: number | null;
+  rule: { all: VariantCondition[] } | null;
+}
+
+export type CampaignVariantInput = Omit<CampaignVariant, "template_name" | "body_preview">;
+
+export interface VariantPreview {
+  total: number;
+  by_variant: { key: string; count: number }[];
+  unmatched: number;
+  conflicts: { keys: string[]; description: string }[];
+  warnings: string[];
+}
+
+export interface AudienceAttribute {
+  key: string;
+  label: string;
+  type: "enum" | "number" | "date" | "bool";
+  values?: string[];
+  coverage_pct: number | null;
+  source: string;
+}
+
+// --- Planner ---------------------------------------------------------------
+
+export type PlanRecurrence = "NONE" | "WEEKLY" | "MONTHLY";
+export type PlanStatus = "DRAFT" | "APPROVED" | "ACTIVE" | "PAUSED" | "CANCELLED" | "COMPLETED";
+
+export interface PlanApproval {
+  status: "NONE" | "APPROVED" | "INVALIDATED";
+  approved_by_name: string | null;
+  approved_at: string | null;
+  invalidated_reason: string | null;
+}
+
+export interface CampaignPlan {
+  id: number;
+  name: string;
+  description: string | null;
+  start_date: string;
+  end_date: string | null;
+  recurrence: PlanRecurrence;
+  status: PlanStatus;
+  approval: PlanApproval;
+  entry_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PlanPayload {
+  name: string;
+  description?: string | null;
+  start_date: string;
+  end_date?: string | null;
+  recurrence: PlanRecurrence;
+}
+
+export interface PlanEntry {
+  id: number;
+  campaign_id: number;
+  campaign_name: string;
+  channels: string[];
+  campaign_type: CampaignType;
+  intent: CampaignIntent;
+  /** Mon=0 .. Sun=6 (WEEKLY plans) */
+  day_of_week: number | null;
+  /** 1-31 (MONTHLY plans) */
+  day_of_month: number | null;
+  /** YYYY-MM-DD (NONE recurrence) */
+  date: string | null;
+  /** HH:MM within 08:00-18:30 */
+  window_start: string;
+  window_end: string;
+  priority: number;
+  daily_target: number | null;
+  carry_over: "NONE" | "NEXT_WINDOW";
+}
+
+export type PlanEntryPayload = Pick<
+  PlanEntry,
+  "campaign_id" | "day_of_week" | "day_of_month" | "date" | "window_start" | "window_end" | "priority" | "daily_target" | "carry_over"
+>;
+
+export type OccurrenceStatus = "PLANNED" | "BLOCKED" | "RUNNING" | "PAUSED" | "COMPLETED" | "FAILED" | "SKIPPED" | "CANCELLED";
+
+export interface Occurrence {
+  date: string;
+  window_start: string;
+  window_end: string;
+  plan_id: number | null;
+  plan_name: string | null;
+  entry_id: number | null;
+  schedule_id: number | null;
+  campaign_id: number;
+  campaign_name: string;
+  channels: string[];
+  campaign_type: CampaignType;
+  intent: CampaignIntent;
+  priority: number;
+  status: OccurrenceStatus;
+  run_id: number | null;
+  estimated_audience: number | null;
+  estimated_minutes: number | null;
+  warnings: string[];
+}
+
+export interface PlannerCalendar {
+  occurrences: Occurrence[];
+  capacity: { date: string; planned_messages: number; daily_capacity: number }[];
+  campaign_hours: { opens: string; closes: string; timezone: string };
+}
+
+// --- Frequency protection --------------------------------------------------
+
+export interface FrequencySummary {
+  cap: number;
+  window_hours: number;
+  customers_contacted_window: number;
+  customers_at_cap: number;
+  customers_one_contact: number;
+  ambiguous_held: number;
+  reservations_open: number;
+  exclusions: { today: number; window: number };
+  by_day: { date: string; contacts: number; exclusions: number }[];
+  legacy_entries: number;
+  updated_at: string;
+}
+
+export interface FrequencyCustomer {
+  msisdn: string;
+  cap: number;
+  window_hours: number;
+  active_contacts: number;
+  remaining: number;
+  next_eligible_at: string | null;
+  contacts: {
+    at: string;
+    campaign_id: number | null;
+    campaign_name: string | null;
+    run_id: number | null;
+    channel: string;
+    state: "CONTACTED" | "AMBIGUOUS" | "RESERVED" | "LEGACY";
+    source: string;
+  }[];
+}
+
+// --- Campaign Intelligence (analytics) --------------------------------------
+
+export type MetricUnit = "count" | "pct" | "tzs" | "tps" | "seconds" | "minutes";
+
+export interface IntelMetric {
+  key: string;
+  label: string;
+  /** For unit "pct" the value is a fraction (0.123 = 12.3%). */
+  value: number | null;
+  unit: MetricUnit;
+  available: boolean;
+  reason: string | null;
+  denominator: string | null;
+  definition: string;
+}
+
+export interface IntelSource {
+  key: string;
+  label: string;
+  available: boolean;
+  coverage_from: string | null;
+  coverage_to: string | null;
+  note: string | null;
+}
+
+export interface IntelMeta {
+  refreshed_at: string | null;
+  attribution_window_days: number;
+  attribution_model: string;
+  sources: IntelSource[];
+}
+
+export interface IntelFilters {
+  from?: string;
+  to?: string;
+  product_code?: string;
+  zone?: string;
+  campaign_id?: number | string;
+  channel?: string;
+  campaign_type?: string;
+  intent?: string;
+}
+
+export type IntelTrendPoint = { date: string } & Record<string, number | null | string>;
+
+export interface IntelOverview {
+  meta: IntelMeta;
+  metrics: IntelMetric[];
+  trend: IntelTrendPoint[];
+}
+
+export interface IntelCampaignRow {
+  campaign_id: number;
+  campaign_name: string;
+  campaign_type: CampaignType | null;
+  intent: CampaignIntent | null;
+  base_name: string | null;
+  product_codes: string[];
+  channels: string[];
+  runs: number;
+  targeted: number | null;
+  eligible: number | null;
+  contacted: number | null;
+  /** fraction */
+  accepted_rate: number | null;
+  failed: number | null;
+  ambiguous: number | null;
+  suppressed: number | null;
+  activations: number | null;
+  engaged: number | null;
+  payers: number | null;
+  revenue_tzs: number | null;
+  opt_outs: number | null;
+  /** fraction */
+  conversion_rate: number | null;
+  revenue_per_contact: number | null;
+}
+
+export interface IntelCampaigns {
+  meta: IntelMeta;
+  rows: IntelCampaignRow[];
+}
+
+export interface IntelCampaignRunRow {
+  run_id: number;
+  run_date: string;
+  status: string;
+  targeted?: number | null;
+  eligible?: number | null;
+  contacted?: number | null;
+  accepted_rate?: number | null;
+  activations?: number | null;
+  conversion_rate?: number | null;
+  revenue_tzs?: number | null;
+  exclusion_breakdown: Record<string, number>;
+  duration_s: number | null;
+  actual_tps: number | null;
+  [k: string]: unknown;
+}
+
+export interface IntelBreakdownRow {
+  key?: string;
+  label?: string;
+  zone?: string;
+  variant_key?: string;
+  contacted?: number | null;
+  activations?: number | null;
+  conversion_rate?: number | null;
+  revenue_tzs?: number | null;
+  [k: string]: unknown;
+}
+
+export interface IntelCampaignDetail {
+  meta: IntelMeta;
+  campaign: { id: number; name: string; campaign_type?: CampaignType | null; intent?: CampaignIntent | null; [k: string]: unknown };
+  metrics: IntelMetric[];
+  runs: IntelCampaignRunRow[];
+  by_zone: IntelBreakdownRow[];
+  by_variant: IntelBreakdownRow[];
+  trend: IntelTrendPoint[];
+}
+
+export type IntelGroupBy = "template" | "variant" | "campaign_type" | "product" | "zone" | "hour";
+
+export interface IntelMessageRow {
+  key: string;
+  label: string;
+  sample_size: number;
+  contacted: number | null;
+  activations: number | null;
+  conversion_rate: number | null;
+  engaged: number | null;
+  engagement_rate: number | null;
+  revenue_tzs: number | null;
+  revenue_per_contact: number | null;
+  opt_outs: number | null;
+  opt_out_rate: number | null;
+  low_sample: boolean;
+}
+
+export interface IntelMessages {
+  meta: IntelMeta;
+  group_by: IntelGroupBy;
+  rows: IntelMessageRow[];
+}
+
+export interface IntelExperiment {
+  meta: IntelMeta;
+  variants: {
+    key: string;
+    is_control: boolean;
+    contacted: number;
+    conversions: number;
+    rate: number | null;
+    ci_low: number | null;
+    ci_high: number | null;
+  }[];
+  conclusion: "INSUFFICIENT_DATA" | "NO_SIGNIFICANT_DIFFERENCE" | "SIGNIFICANT";
+  note: string | null;
 }
