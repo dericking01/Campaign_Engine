@@ -26,6 +26,7 @@ DATA_TABLES = [
     "staff_contacts", "audit_logs", "contact_frequency", "campaign_variants", "message_template_versions",
     "message_templates", "plans", "customer_lifecycle", "customer_engagement", "attributed_outcomes", "run_metrics",
     "src_activations", "src_churn", "src_charges", "src_engagement_daily", "analytics_watermarks",
+    "contact_subscriptions",
 ]
 
 

@@ -281,6 +281,23 @@ def _materialize_variant_messages(db: Session, run, campaign) -> None:
     logger.info("dispatch.variants_assigned", campaign_run_id=run.id, series_step=step, **counts)
 
 
+def _snapshot_subscriptions(db: Session, campaign_run_id: int) -> None:
+    """Products each about-to-be-messaged customer is subscribed to when
+    dispatch starts (the churn-intelligence cohort baseline)."""
+    db.execute(
+        text("""
+            INSERT INTO campaign.contact_subscriptions (campaign_run_id, customer_msisdn, product_code)
+            SELECT DISTINCT m.campaign_run_id, m.customer_msisdn, s.product_code
+            FROM campaign.messages m
+            JOIN campaign.customer_subscription_state s
+              ON s.customer_msisdn = m.customer_msisdn AND s.is_subscribed
+            WHERE m.campaign_run_id = :rid AND m.status = 'CREATED'
+            ON CONFLICT DO NOTHING
+        """),
+        {"rid": campaign_run_id},
+    )
+
+
 def queue_run_messages(db: Session, campaign_run_id: int) -> int:
     """Materialises messages for a READY/SCHEDULED run, re-checks
     eligibility (run-start check: DND/subscriber/cooldown -> SUPPRESSED),
@@ -320,6 +337,7 @@ def queue_run_messages(db: Session, campaign_run_id: int) -> int:
         _materialize_messages(db, campaign_run_id, campaign)
 
     suppressed = elig.suppress_ineligible_created_messages(db, campaign_run_id)
+    _snapshot_subscriptions(db, campaign_run_id)
 
     db.execute(
         text("""
