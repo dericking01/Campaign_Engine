@@ -189,6 +189,10 @@ services:
     <<: *worker-defaults
     environment:
       WORKER_TYPE: dispatch-sms
+    # owner-approved 2026-12-28; the Redis sliding windows keep the combined
+    # rate under the channel and global limits whatever the replica count
+    deploy:
+      replicas: 3
 
   worker-dispatch-ivr:
     <<: *worker-defaults
