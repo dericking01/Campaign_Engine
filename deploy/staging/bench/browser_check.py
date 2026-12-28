@@ -92,7 +92,10 @@ def main() -> int:
         def campaign_detail():
             page.goto(f"{st.BASE}/campaigns")
             page.get_by_role("checkbox", name="Show archived").check()
-            row = page.locator("tr", has_text=str(stg.scalar(f"select name from campaign.campaigns where id={campaign_id}")))
+            name = str(stg.scalar(f"select name from campaign.campaigns where id={campaign_id}"))
+            # The campaign table paginates; narrow it to the target first.
+            page.get_by_test_id("table-search").fill(name)
+            row = page.locator("tr", has_text=name).first
             row.get_by_role("button", name="View").click()
             expect(page.get_by_test_id("approval-badge")).to_be_visible(timeout=10000)
             expect(page.get_by_test_id("schedule-editor")).to_contain_text("Schedule")
