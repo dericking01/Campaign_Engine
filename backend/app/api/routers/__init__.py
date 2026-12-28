@@ -8,6 +8,7 @@ from app.api.routers import (
     bases,
     campaigns,
     dnd,
+    frequency,
     health,
     imports,
     messages,
@@ -39,3 +40,4 @@ api_router.include_router(system.router)
 api_router.include_router(staff.router)
 api_router.include_router(users.router)
 api_router.include_router(roles.router)
+api_router.include_router(frequency.router)
