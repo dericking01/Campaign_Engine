@@ -49,7 +49,83 @@ AMBIGUOUS_RATE_THRESHOLD = 0.02
 # before 18:30 may be recorded shortly after it.
 OUTSIDE_HOURS_GRACE_S = 60
 # Immediate (no persistence): critical safety violations.
-SAFETY_KEYS = ("tps_ceiling_violation", "dispatch_outside_campaign_hours")
+SAFETY_KEYS = ("tps_ceiling_violation", "dispatch_outside_campaign_hours", "frequency_cap_violation")
+ANALYTICS_FAILURES = 3
+ANALYTICS_STALE_S = 1800
+
+
+def _campaign_intelligence_conditions(db: Session, out: dict) -> None:
+    """Frequency cap, scheduled execution, variant assignment and analytics
+    integrity. All bounded to recent rows."""
+    from app.services import frequency_service as freq
+    from app.services.campaign_hours import TZ
+
+    # Hard cap: customers contacted in the last 15 min whose active weight in
+    # the rolling window exceeds the cap (should be impossible).
+    n = db.execute(text(f"""
+        SELECT count(*) FROM (
+            SELECT f.customer_msisdn FROM campaign.contact_frequency f
+            WHERE f.customer_msisdn IN (SELECT customer_msisdn FROM campaign.contact_frequency
+                                        WHERE source = 'ENGINE' AND contacted_at > now() - interval '15 minutes')
+              AND {freq.active('f')}
+            GROUP BY 1 HAVING sum(f.weight) > :cap) x"""), {"cap": freq.FREQUENCY_CAP}).scalar()
+    if n:
+        out["frequency_cap_violation"] = ("CRITICAL", f"{n} customers above the frequency cap of "
+                                          f"{freq.FREQUENCY_CAP} campaign messages per 7 days", {"customers": int(n)})
+
+    # Scheduled executions that did not happen today.
+    today = datetime.now(TZ).date()
+    for r in db.execute(text("""
+        SELECT e.schedule_id, c.name, e.action, e.detail FROM campaign.schedule_executions e
+        JOIN campaign.campaigns c ON c.id = e.campaign_id
+        WHERE e.planned_date = :d AND (e.action = 'SKIPPED_MISSED'
+              OR (e.action IN ('START_DEFERRED','DEFERRED_STALE_PROJECTION','RESUME_DEFERRED')
+                  AND e.created_at < now() - interval '15 minutes'
+                  AND NOT EXISTS (SELECT 1 FROM campaign.schedule_executions s2 WHERE s2.schedule_id = e.schedule_id
+                                  AND s2.planned_date = e.planned_date AND s2.action IN ('STARTED','RUN_CREATED',
+                                  'CARRYOVER_RESUMED') AND s2.created_at > e.created_at)))"""), {"d": today}):
+        out[f"scheduled_execution_missed:{r.schedule_id}"] = (
+            "WARNING", f"Scheduled campaign {r.name} did not execute today ({r.action}: {(r.detail or '')[:120]})",
+            {"schedule_id": r.schedule_id, "action": r.action})
+
+    # Variant assignment: every customer message of a variant run carries the
+    # variant its audience member was assigned.
+    for r in db.execute(text("""
+        SELECT m.campaign_run_id, count(*) AS n FROM campaign.campaign_runs r
+        JOIN campaign.messages m ON m.campaign_run_id = r.id
+        JOIN campaign.audience_members am ON am.campaign_run_id = m.campaign_run_id
+             AND am.customer_msisdn = m.customer_msisdn
+        WHERE r.started_at > now() - interval '2 days' AND am.variant_key IS NOT NULL
+          AND m.variant_key IS DISTINCT FROM am.variant_key
+        GROUP BY 1""")):
+        out[f"variant_assignment_mismatch:{r.campaign_run_id}"] = (
+            "CRITICAL", f"Run {r.campaign_run_id}: {r.n} messages carry a variant other than the customer's "
+            "assignment", {"run_id": r.campaign_run_id, "messages": int(r.n)})
+
+    # Analytics refresh failing persistently.
+    for r in db.execute(text("""
+        SELECT source, consecutive_failures, last_error, last_success_at FROM campaign.analytics_watermarks
+        WHERE consecutive_failures >= :f
+           OR (last_success_at IS NOT NULL AND last_success_at < now() - make_interval(secs => :s))"""),
+            {"f": ANALYTICS_FAILURES, "s": ANALYTICS_STALE_S}):
+        out[f"analytics_refresh_failing:{r.source}"] = (
+            "WARNING", f"Analytics source {r.source} not refreshed ({r.consecutive_failures} consecutive failures"
+            f"{': ' + r.last_error[:120] if r.last_error else ''})", {"source": r.source})
+
+    # Attribution integrity: credited touches must precede the event within
+    # the window and every credited charge must exist in the projection.
+    bad = db.execute(text("""
+        SELECT count(*) FROM campaign.attributed_outcomes ao
+        WHERE ao.attributed_at > now() - interval '1 day'
+          AND (ao.contacted_at > ao.event_at OR ao.event_at > ao.contacted_at + make_interval(days => ao.window_days)
+               OR (ao.outcome_type = 'CHARGE' AND NOT EXISTS (SELECT 1 FROM campaign.src_charges s
+                                                               WHERE s.source_id = ao.source_id))
+               OR (ao.outcome_type = 'ACTIVATION' AND NOT EXISTS (SELECT 1 FROM campaign.src_activations s
+                                                                   WHERE s.source_id = ao.source_id)))""")).scalar()
+    if bad:
+        out["attribution_inconsistency"] = ("WARNING", f"{bad} attributed outcomes fail integrity checks "
+                                            "(touch after event, outside window, or missing source event)",
+                                            {"rows": int(bad)})
 
 
 def _conditions(db: Session) -> dict[str, tuple[str, str, dict]]:
@@ -184,6 +260,11 @@ def _conditions(db: Session) -> dict[str, tuple[str, str, dict]]:
     if size_gb and float(size_gb) > DB_SIZE_WARN_GB:
         out["db_storage"] = ("WARNING", f"Campaign schema {float(size_gb):.0f} GB above {DB_SIZE_WARN_GB:.0f} GB",
                              {"size_gb": float(size_gb)})
+    try:
+        _campaign_intelligence_conditions(db, out)
+    except Exception as exc:  # noqa: BLE001 - never blocks the core alerts
+        db.rollback()
+        logger.warning("alerts.intelligence_conditions_failed", error=type(exc).__name__)
     return out
 
 
