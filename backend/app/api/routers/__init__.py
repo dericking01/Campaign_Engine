@@ -18,6 +18,7 @@ from app.api.routers import (
     staff,
     templates,
     plans,
+    intelligence,
     subscriptions,
     system,
     users,
@@ -45,3 +46,4 @@ api_router.include_router(roles.router)
 api_router.include_router(frequency.router)
 api_router.include_router(templates.router)
 api_router.include_router(plans.router)
+api_router.include_router(intelligence.router)

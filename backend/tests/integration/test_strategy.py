@@ -155,6 +155,14 @@ def test_ab_assignment_is_stable_with_holdout(db, published):
     again = ss.assign_run_variants(db, db.get(Campaign, cid), rid, series_step=None)
     db.rollback()
     assert again == {k: v for k, v in counts.items() if v}
+    # The experiment report compares arms with the holdout, never on too little data.
+    from app.services import intelligence_service as svc
+
+    exp = svc.experiment(db, cid)
+    db.rollback()
+    assert {v["key"]: v["contacted"] for v in exp["variants"]} == {k: v for k, v in counts.items() if v}
+    assert exp["conclusion"] == "INSUFFICIENT_DATA" and next(v for v in exp["variants"] if v["is_control"])["key"] \
+        == "HOLDOUT"
 
 
 def test_series_steps_advance_per_run_and_stop_when_exhausted(db, published):

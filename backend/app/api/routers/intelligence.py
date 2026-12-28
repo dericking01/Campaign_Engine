@@ -1,0 +1,95 @@
+"""Campaign Intelligence analytics (contracts: api_contracts.md). Aggregates
+only - no customer identifiers are ever returned. format=csv exports need
+reports:export."""
+
+import csv
+import io
+from datetime import date
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import StreamingResponse
+from sqlalchemy.orm import Session
+
+from app.core.db import get_db
+from app.core.deps import get_current_user, require_action
+from app.core.permissions import Action, role_can
+from app.models.user import User
+from app.services import intelligence_service as svc
+from app.services.rbac import get_role_actions
+
+router = APIRouter(prefix="/intelligence", tags=["intelligence"])
+VIEW = [Depends(require_action(Action.REPORTS_VIEW))]
+
+
+def filters(from_: date | None = Query(None, alias="from"), to: date | None = None, product_code: str | None = None,
+            zone: str | None = None, campaign_id: int | None = None, channel: str | None = None,
+            campaign_type: str | None = None, intent: str | None = None) -> svc.Filters:
+    try:
+        return svc.Filters(from_=from_, to=to, product_code=product_code, zone=zone, campaign_id=campaign_id,
+                           channel=channel, campaign_type=campaign_type, intent=intent)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+
+
+def _maybe_csv(fmt: str | None, rows: list[dict], name: str, db: Session, user: User, data: dict):
+    if fmt != "csv":
+        return data
+    if not role_can(get_role_actions(db, user.role), Action.REPORTS_EXPORT):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "exporting requires reports:export")
+    from app.services.audit import write_audit_log
+
+    write_audit_log(db, actor_id=user.id, action="intelligence.export", entity_type="report", entity_id=name,
+                    new_value={"rows": len(rows)})
+    db.commit()
+    buf = io.StringIO()
+    cols = list(rows[0].keys()) if rows else ["empty"]
+    w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
+    w.writeheader()
+    for r in rows:
+        w.writerow({k: (v if not isinstance(v, (dict, list)) else str(v)) for k, v in r.items()})
+    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
+                             headers={"Content-Disposition": f'attachment; filename="{name}.csv"'})
+
+
+def _call(fn, *a):
+    try:
+        return fn(*a)
+    except LookupError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+
+
+@router.get("/overview", dependencies=VIEW)
+def overview(f: svc.Filters = Depends(filters), format: str | None = None, db: Session = Depends(get_db),
+             user: User = Depends(get_current_user)):
+    data = _call(svc.overview, db, f)
+    return _maybe_csv(format, data["metrics"], "intelligence_overview", db, user, data)
+
+
+@router.get("/campaigns", dependencies=VIEW)
+def campaigns(f: svc.Filters = Depends(filters), format: str | None = None, db: Session = Depends(get_db),
+              user: User = Depends(get_current_user)):
+    data = _call(svc.campaigns, db, f)
+    return _maybe_csv(format, data["rows"], "intelligence_campaigns", db, user, data)
+
+
+@router.get("/campaigns/{campaign_id}", dependencies=VIEW)
+def campaign_detail(campaign_id: int, f: svc.Filters = Depends(filters), format: str | None = None,
+                    db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    data = _call(svc.campaign_detail, db, campaign_id, f)
+    return _maybe_csv(format, data["runs"], f"intelligence_campaign_{campaign_id}", db, user, data)
+
+
+@router.get("/messages", dependencies=VIEW)
+def messages(group_by: str = "template", f: svc.Filters = Depends(filters), format: str | None = None,
+             db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    data = _call(svc.messages, db, f, group_by)
+    return _maybe_csv(format, data["rows"], f"intelligence_messages_{group_by}", db, user, data)
+
+
+@router.get("/experiments/{campaign_id}", dependencies=VIEW)
+def experiment(campaign_id: int, format: str | None = None, db: Session = Depends(get_db),
+               user: User = Depends(get_current_user)):
+    data = _call(svc.experiment, db, campaign_id)
+    return _maybe_csv(format, data["variants"], f"experiment_{campaign_id}", db, user, data)

@@ -383,11 +383,11 @@ def job_run_metrics(c) -> int:
 def refresh_run_metrics(c, rid: int) -> None:
     c.execute(text("""
         INSERT INTO campaign.run_metrics (campaign_run_id, campaign_id, run_date, status, eligible, messages,
-            unique_recipients, sent, dead, ambiguous, suppressed, retried, exclusions, by_variant, by_zone, by_channel,
+            unique_recipients, contacted, sent, dead, ambiguous, suppressed, retried, exclusions, by_variant, by_zone, by_channel,
             first_attempt_at, last_attempt_at, duration_s, actual_tps, refreshed_at)
         SELECT r.id, r.campaign_id, r.run_date, r.status,
                (SELECT count(*) FROM campaign.audience_members a WHERE a.campaign_run_id = r.id AND a.eligible),
-               COALESCE(ms.messages, 0), COALESCE(ms.uniq, 0), COALESCE(ms.sent, 0), COALESCE(ms.dead, 0),
+               COALESCE(ms.messages, 0), COALESCE(ms.uniq, 0), COALESCE(ms.contacted, 0), COALESCE(ms.sent, 0), COALESCE(ms.dead, 0),
                COALESCE(ms.amb, 0), COALESCE(ms.sup, 0), COALESCE(ms.retried, 0),
                COALESCE((SELECT jsonb_object_agg(k, v) FROM (
                    SELECT key AS k, value AS v FROM jsonb_each((SELECT s.exclusion_breakdown -> 'totals'
@@ -397,12 +397,20 @@ def refresh_run_metrics(c, rid: int) -> None:
                    UNION ALL
                    SELECT 'msg_' || lower(suppression_reason), to_jsonb(count(*)) FROM campaign.messages
                    WHERE campaign_run_id = r.id AND status = 'SUPPRESSED' GROUP BY suppression_reason) e), '{}'),
-               COALESCE((SELECT jsonb_object_agg(k, jsonb_build_object('messages', n, 'sent', s)) FROM (
-                   SELECT COALESCE(variant_key, '-') AS k, count(*) AS n, count(*) FILTER (WHERE status = 'SENT') AS s
-                   FROM campaign.messages WHERE campaign_run_id = r.id GROUP BY 1) v), '{}'),
-               COALESCE((SELECT jsonb_object_agg(k, jsonb_build_object('eligible', n, 'sent', s)) FROM (
+               COALESCE((SELECT jsonb_object_agg(k, jsonb_build_object('assigned', a, 'messages', n, 'sent', s,
+                                                                       'contacted', u)) FROM (
+                   SELECT COALESCE(av.k, mv.k) AS k, COALESCE(av.a, 0) AS a, COALESCE(mv.n, 0) AS n,
+                          COALESCE(mv.s, 0) AS s, COALESCE(mv.u, 0) AS u
+                   FROM (SELECT COALESCE(variant_key, '-') AS k, count(*) AS a FROM campaign.audience_members
+                         WHERE campaign_run_id = r.id AND eligible GROUP BY 1) av
+                   FULL JOIN (SELECT COALESCE(variant_key, '-') AS k, count(*) AS n,
+                                     count(*) FILTER (WHERE status = 'SENT') AS s,
+                                     count(DISTINCT customer_msisdn) FILTER (WHERE status = 'SENT') AS u
+                              FROM campaign.messages WHERE campaign_run_id = r.id GROUP BY 1) mv ON mv.k = av.k) v), '{}'),
+               COALESCE((SELECT jsonb_object_agg(k, jsonb_build_object('eligible', n, 'sent', s, 'contacted', u)) FROM (
                    SELECT COALESCE(a.zone, '-') AS k, count(DISTINCT a.customer_msisdn) AS n,
-                          count(m.id) FILTER (WHERE m.status = 'SENT') AS s
+                          count(m.id) FILTER (WHERE m.status = 'SENT') AS s,
+                          count(DISTINCT a.customer_msisdn) FILTER (WHERE m.status = 'SENT') AS u
                    FROM campaign.audience_members a
                    LEFT JOIN campaign.messages m ON m.campaign_run_id = a.campaign_run_id
                         AND m.customer_msisdn = a.customer_msisdn
@@ -417,6 +425,7 @@ def refresh_run_metrics(c, rid: int) -> None:
         FROM campaign.campaign_runs r
         LEFT JOIN LATERAL (
             SELECT count(*) AS messages, count(DISTINCT customer_msisdn) AS uniq,
+                   count(DISTINCT customer_msisdn) FILTER (WHERE status = 'SENT') AS contacted,
                    count(*) FILTER (WHERE status = 'SENT') AS sent, count(*) FILTER (WHERE status = 'DEAD') AS dead,
                    count(*) FILTER (WHERE status = 'FAILED_UNCONFIRMED') AS amb,
                    count(*) FILTER (WHERE status = 'SUPPRESSED') AS sup,
@@ -428,7 +437,7 @@ def refresh_run_metrics(c, rid: int) -> None:
         WHERE r.id = :rid
         ON CONFLICT (campaign_run_id) DO UPDATE SET
             status = EXCLUDED.status, eligible = EXCLUDED.eligible, messages = EXCLUDED.messages,
-            unique_recipients = EXCLUDED.unique_recipients, sent = EXCLUDED.sent, dead = EXCLUDED.dead,
+            unique_recipients = EXCLUDED.unique_recipients, contacted = EXCLUDED.contacted, sent = EXCLUDED.sent, dead = EXCLUDED.dead,
             ambiguous = EXCLUDED.ambiguous, suppressed = EXCLUDED.suppressed, retried = EXCLUDED.retried,
             exclusions = EXCLUDED.exclusions, by_variant = EXCLUDED.by_variant, by_zone = EXCLUDED.by_zone,
             by_channel = EXCLUDED.by_channel, first_attempt_at = EXCLUDED.first_attempt_at,

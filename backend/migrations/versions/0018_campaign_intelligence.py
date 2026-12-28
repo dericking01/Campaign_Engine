@@ -167,6 +167,7 @@ def upgrade() -> None:
             eligible BIGINT NOT NULL DEFAULT 0,
             messages BIGINT NOT NULL DEFAULT 0,
             unique_recipients BIGINT NOT NULL DEFAULT 0,
+            contacted BIGINT NOT NULL DEFAULT 0,
             sent BIGINT NOT NULL DEFAULT 0,
             dead BIGINT NOT NULL DEFAULT 0,
             ambiguous BIGINT NOT NULL DEFAULT 0,
