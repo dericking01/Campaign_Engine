@@ -43,6 +43,12 @@ class Campaign(Base, TimestampMixin):
     automation_enabled: Mapped[bool] = mapped_column(nullable=False, server_default="false")
     archived_at: Mapped[datetime | None]
     include_staff_notifications: Mapped[bool] = mapped_column(nullable=False, server_default="false")
+    campaign_type: Mapped[str] = mapped_column(String, nullable=False, server_default="GENERAL")
+    intent: Mapped[str] = mapped_column(String, nullable=False, server_default="ACQUISITION")
+    subscriber_policy: Mapped[str] = mapped_column(String, nullable=False, server_default="EXCLUDE_SUBSCRIBED")
+    lifecycle_segment: Mapped[str | None] = mapped_column(String)
+    ab_config: Mapped[dict | None] = mapped_column(JSONB)
+    series_config: Mapped[dict | None] = mapped_column(JSONB)
     """When true, every active app.models.staff.StaffContact is snapshotted
     into this run's messages alongside the real audience, for compliance
     (staff must receive every campaign message a running campaign sends)."""
@@ -85,6 +91,25 @@ class CampaignRun(Base, TimestampMixin):
     finalized_at: Mapped[datetime | None]
     schedule_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("campaign.schedules.id"))
     trigger: Mapped[str] = mapped_column(String, nullable=False, server_default="MANUAL")
+    series_step: Mapped[int | None] = mapped_column(Integer)
+
+
+class Plan(Base, TimestampMixin):
+    __tablename__ = "plans"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    description: Mapped[str | None] = mapped_column(String)
+    start_date: Mapped[date] = mapped_column(nullable=False)
+    end_date: Mapped[date | None]
+    recurrence: Mapped[str] = mapped_column(String, nullable=False, server_default="WEEKLY")
+    status: Mapped[str] = mapped_column(String, nullable=False, server_default="DRAFT")
+    approval_status: Mapped[str] = mapped_column(String, nullable=False, server_default="NONE")
+    approved_config_hash: Mapped[str | None] = mapped_column(String)
+    approved_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("campaign.users.id"))
+    approved_at: Mapped[datetime | None]
+    invalidated_reason: Mapped[str | None] = mapped_column(String)
+    created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("campaign.users.id"))
 
 
 class Schedule(Base, TimestampMixin):
@@ -110,6 +135,10 @@ class Schedule(Base, TimestampMixin):
     catch_up_missed: Mapped[bool] = mapped_column(nullable=False, server_default="false")
     status: Mapped[str] = mapped_column(String, nullable=False, server_default="ACTIVE")
     created_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("campaign.users.id"))
+    plan_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("campaign.plans.id"))
+    month_days: Mapped[list[int] | None] = mapped_column(ARRAY(SmallInteger))
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, server_default="100")
+    daily_target: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class RotationState(Base):
