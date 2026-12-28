@@ -38,7 +38,7 @@ from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
 
-RECIPIENT = os.environ.get("CAMPAIGN_MONITOR_TO", "dericking01@afyacall.co.tz")
+RECIPIENT = os.environ.get("CAMPAIGN_MONITOR_TO", "derrick@afyacall.co.tz")
 MAIL_ENV = Path(os.environ.get("CAMPAIGN_MONITOR_MAIL_ENV", "/root/cronjob/emails/.env"))
 STATE = Path(os.environ.get("CAMPAIGN_MONITOR_STATE", "/var/lib/campaign-engine-monitor/state.json"))
 LOG = Path(os.environ.get("CAMPAIGN_MONITOR_LOG", "/var/log/campaign-engine-monitor.log"))

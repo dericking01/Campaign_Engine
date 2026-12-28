@@ -816,7 +816,7 @@ Customer campaign dispatch is permitted only **08:00 ≤ time < 18:30 Africa/Dar
 ## Operational e-mail alerts
 
 `deploy/monitoring/campaign_monitor.py` runs from cron every 2 minutes (`/etc/cron.d/campaign-engine-monitor`,
-with `flock`) and e-mails `dericking01@afyacall.co.tz` through the existing AfyaCall alert mailer
+with `flock`) and e-mails `derrick@afyacall.co.tz` through the existing AfyaCall alert mailer
 (`/root/cronjob/emails/.env`; credentials are read at run time and never copied).
 
 * **Sources:** the engine's own evaluation (`app.scripts.alert_snapshot`), plus host checks for API health,
