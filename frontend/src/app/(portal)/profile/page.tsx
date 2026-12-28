@@ -6,37 +6,14 @@ import { api, ApiError } from "@/services/api";
 import { useAuth } from "@/features/auth/AuthProvider";
 import { PageHeader } from "@/components/PageHeader";
 import { OtpInput } from "@/components/OtpInput";
-import { Alert, Button, Card, CardHeader, Input, PasswordInput } from "@/components/ui";
-import { cn } from "@/lib/cn";
+import { Alert, Badge, Button, Card, CardHeader, Input, PasswordInput, Switch, useConfirm, useToast } from "@/components/ui";
 
 const PHONE_RE = /^255[0-9]{9}$/;
 
-function Toggle({ checked, disabled, onChange }: { checked: boolean; disabled?: boolean; onChange: () => void }) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      disabled={disabled}
-      onClick={onChange}
-      className={cn(
-        "relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors duration-150",
-        checked ? "bg-brand-800" : "bg-line-strong",
-        disabled && "cursor-not-allowed opacity-50"
-      )}
-    >
-      <span
-        className={cn(
-          "inline-block h-5 w-5 transform rounded-full bg-white shadow-soft transition-transform duration-150",
-          checked ? "translate-x-6" : "translate-x-1"
-        )}
-      />
-    </button>
-  );
-}
-
 export default function ProfilePage() {
   const auth = useAuth();
+  const toast = useToast();
+  const confirm = useConfirm();
 
   // --- Profile details ---
   const [fullName, setFullName] = useState(auth.user?.full_name ?? "");
@@ -80,7 +57,7 @@ export default function ProfilePage() {
         email: email.trim(),
         phone: phone.trim() || undefined,
       });
-      setProfileMessage({ text: "Profile updated.", tone: "success" });
+      toast.success("Profile updated");
     } catch (err) {
       setProfileMessage({ text: err instanceof ApiError ? err.message : "Could not update profile", tone: "error" });
     } finally {
@@ -95,11 +72,20 @@ export default function ProfilePage() {
       setTwoFactorMessage({ text: "Add a phone number before enabling 2FA.", tone: "error" });
       return;
     }
+    if (!next) {
+      const ok = await confirm({
+        title: "Turn off two-factor authentication?",
+        description: "Signing in will only need your password. Password resets still require a code sent to your phone.",
+        confirmLabel: "Turn off 2FA",
+        tone: "danger",
+      });
+      if (ok === null) return;
+    }
     setTogglingTwoFactor(true);
     setTwoFactorMessage(null);
     try {
       await api.updateTwoFactor(next);
-      setTwoFactorMessage({ text: next ? "Two-factor authentication enabled." : "Two-factor authentication disabled.", tone: "success" });
+      toast.success(next ? "Two-factor authentication enabled" : "Two-factor authentication disabled");
       window.location.reload();
     } catch (err) {
       setTwoFactorMessage({ text: err instanceof ApiError ? err.message : "Could not update 2FA", tone: "error" });
@@ -141,7 +127,7 @@ export default function ProfilePage() {
     setPwMessage(null);
     try {
       await api.confirmPasswordChange(pwPendingToken, code, newPassword);
-      setPwMessage({ text: "Password changed successfully.", tone: "success" });
+      toast.success("Password changed");
       setPwStep("idle");
       setCurrentPassword("");
       setNewPassword("");
@@ -157,14 +143,41 @@ export default function ProfilePage() {
     }
   }
 
+  const initials = (auth.user.full_name || auth.user.email)
+    .split(/[\s@.]+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((w) => w[0]?.toUpperCase())
+    .join("");
+
   return (
     <>
-      <PageHeader title="My Profile" description="Update your account details, security preferences and password." />
+      <PageHeader eyebrow="Account" title="My Profile" description="Your account details, sign-in security and password." />
+
+      <Card className="mb-5 overflow-hidden">
+        <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-accent-soft/80 via-transparent to-transparent" aria-hidden="true" />
+        <div className="relative flex flex-wrap items-center gap-4">
+          <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-brand-500 to-brand-800 text-[18px] font-semibold text-white shadow-soft">
+            {initials}
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-[17px] font-semibold text-ink">{auth.user.full_name || auth.user.email}</p>
+            <p className="truncate text-[13px] text-ink-muted">{auth.user.email}</p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Badge tone="brand">{auth.user.role}</Badge>
+            <Badge tone={auth.user.two_factor_enabled ? "success" : "warning"} dot>
+              {auth.user.two_factor_enabled ? "2FA on" : "2FA off"}
+            </Badge>
+            <Badge tone="neutral">Idle sign-out after {auth.user.session_idle_timeout_minutes} min</Badge>
+          </div>
+        </div>
+      </Card>
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         <Card>
-          <CardHeader title="Profile details" description="Your name, email and registered phone number." />
-          <form onSubmit={onSaveProfile} className="space-y-4">
+          <CardHeader icon={<User />} title="Profile details" description="Your name, email and registered phone number." />
+          <form onSubmit={onSaveProfile} className="space-y-4" noValidate>
             <Input label="Full name" icon={<User />} value={fullName} onChange={(e) => setFullName(e.target.value)} />
             <Input label="Email" type="email" icon={<Mail />} value={email} onChange={(e) => setEmail(e.target.value)} />
             <Input
@@ -173,34 +186,27 @@ export default function ProfilePage() {
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
               placeholder="255XXXXXXXXX"
-              hint="Used for login verification codes and password resets"
+              hint="Used for sign-in verification codes and password resets."
             />
             {profileMessage && <Alert tone={profileMessage.tone === "success" ? "success" : "error"}>{profileMessage.text}</Alert>}
-            <Button type="submit" loading={savingProfile}>
-              Save changes
-            </Button>
+            <div className="flex justify-end border-t border-line pt-4">
+              <Button type="submit" loading={savingProfile}>
+                Save changes
+              </Button>
+            </div>
           </form>
         </Card>
 
         <div className="flex flex-col gap-5">
           <Card>
-            <CardHeader title="Two-factor authentication" description="Require a code sent to your phone every time you sign in." />
-            <div className="flex items-center justify-between gap-4 rounded-lg border border-line bg-surface-sunken/50 px-4 py-3.5">
-              <div className="flex items-center gap-3">
-                <ShieldCheck className={cn("h-5 w-5", auth.user.two_factor_enabled ? "text-brand-700" : "text-ink-faint")} />
-                <div>
-                  <p className="text-[13.5px] font-medium text-ink">
-                    {auth.user.two_factor_enabled ? "Enabled" : "Disabled"}
-                  </p>
-                  <p className="text-[12.5px] text-ink-faint">
-                    {auth.user.phone ? `Codes are sent to ${auth.user.phone}` : "Add a phone number to enable this"}
-                  </p>
-                </div>
-              </div>
-              <Toggle
+            <CardHeader icon={<ShieldCheck />} title="Two-factor authentication" description="Require a code sent to your phone every time you sign in." />
+            <div className="rounded-xl border border-line bg-surface-subtle px-4 py-3.5">
+              <Switch
                 checked={auth.user.two_factor_enabled}
-                disabled={togglingTwoFactor || !auth.user.phone}
-                onChange={onToggleTwoFactor}
+                disabled={togglingTwoFactor || (!auth.user.phone && !auth.user.two_factor_enabled)}
+                onChange={() => void onToggleTwoFactor()}
+                label={auth.user.two_factor_enabled ? "Enabled" : "Disabled"}
+                description={auth.user.phone ? `Codes are sent to ${auth.user.phone}` : "Add a phone number to enable this"}
               />
             </div>
             {twoFactorMessage && (
@@ -208,16 +214,15 @@ export default function ProfilePage() {
                 {twoFactorMessage.text}
               </Alert>
             )}
-            <p className="mt-4 text-[12.5px] text-ink-faint">
-              Even with 2FA disabled, resetting a forgotten password always requires a verification code sent to
-              your registered phone.
+            <p className="mt-4 text-[12.5px] leading-relaxed text-ink-faint">
+              Even with 2FA disabled, resetting a forgotten password always requires a verification code sent to your registered phone.
             </p>
           </Card>
 
           <Card>
-            <CardHeader title="Change password" description="Confirmed via a verification code sent to your phone." />
+            <CardHeader icon={<KeyRound />} title="Change password" description="Confirmed with a verification code sent to your phone." />
             {pwStep === "idle" ? (
-              <form onSubmit={onRequestPasswordOtp} className="space-y-4">
+              <form onSubmit={onRequestPasswordOtp} className="space-y-4" noValidate>
                 <PasswordInput
                   label="Current password"
                   icon={<Lock />}
@@ -241,47 +246,41 @@ export default function ProfilePage() {
                   onChange={(e) => setConfirmPassword(e.target.value)}
                 />
                 {pwMessage && <Alert tone={pwMessage.tone === "success" ? "success" : "error"}>{pwMessage.text}</Alert>}
-                <Button type="submit" loading={requestingPwOtp} icon={<KeyRound />} disabled={!auth.user.phone}>
-                  Send verification code
-                </Button>
-                {!auth.user.phone && (
-                  <p className="text-[12.5px] text-ink-faint">Add a phone number above before changing your password.</p>
-                )}
+                {!auth.user.phone && <p className="text-[12.5px] text-ink-faint">Add a phone number before changing your password.</p>}
+                <div className="flex justify-end border-t border-line pt-4">
+                  <Button type="submit" loading={requestingPwOtp} icon={<KeyRound />} disabled={!auth.user.phone}>
+                    Send verification code
+                  </Button>
+                </div>
               </form>
             ) : (
               <div className="space-y-5">
-                <p className="text-[13.5px] text-ink-muted">
-                  Enter the 4-character code sent to {auth.user.phone}.
-                </p>
-                <OtpInput
-                  key={pwOtpReset}
-                  reset={pwOtpReset}
-                  disabled={confirmingPw}
-                  onChange={setPwCode}
-                  onComplete={confirmPasswordChange}
-                />
+                <p className="text-[13.5px] text-ink-muted">Enter the 4-character code sent to {auth.user.phone}.</p>
+                <OtpInput key={pwOtpReset} reset={pwOtpReset} disabled={confirmingPw} onChange={setPwCode} onComplete={confirmPasswordChange} />
                 {pwMessage && <Alert tone={pwMessage.tone === "success" ? "success" : "error"}>{pwMessage.text}</Alert>}
-                <Button
-                  loading={confirmingPw}
-                  disabled={pwCode.length !== 4}
-                  icon={<ShieldCheck />}
-                  onClick={() => confirmPasswordChange(pwCode)}
-                >
-                  Confirm
-                </Button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPwStep("idle");
-                    setPwPendingToken(null);
-                    setPwCode("");
-                    setPwMessage(null);
-                  }}
-                  className="flex items-center gap-1.5 text-[13px] font-medium text-ink-muted hover:text-ink"
-                >
-                  <ArrowLeft className="h-3.5 w-3.5" />
-                  Cancel
-                </button>
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPwStep("idle");
+                      setPwPendingToken(null);
+                      setPwCode("");
+                      setPwMessage(null);
+                    }}
+                    className="focus-ring flex items-center gap-1.5 rounded-md text-[13px] font-medium text-ink-muted hover:text-ink"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                    Back
+                  </button>
+                  <Button
+                    loading={confirmingPw}
+                    disabled={pwCode.length !== 4}
+                    icon={<ShieldCheck />}
+                    onClick={() => confirmPasswordChange(pwCode)}
+                  >
+                    Confirm
+                  </Button>
+                </div>
               </div>
             )}
           </Card>

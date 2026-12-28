@@ -1,8 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { KeyRound, Pencil, Plus, ShieldCheck, ShieldOff, Trash2, Users, X } from "lucide-react";
-import { api, ApiError } from "@/services/api";
+import { useMemo, useState } from "react";
+import { KeyRound, Pencil, Plus, ShieldCheck, ShieldOff, Trash2, UserCog, Users } from "lucide-react";
+import { api } from "@/services/api";
 import { useAuth } from "@/features/auth/AuthProvider";
 import type { RoleDetail, UserAccount } from "@/types";
 import { PageHeader } from "@/components/PageHeader";
@@ -11,145 +11,304 @@ import {
   Badge,
   Button,
   Card,
-  CardHeader,
   Checkbox,
+  DataTable,
+  Drawer,
   EmptyState,
+  ErrorState,
   Input,
   Select,
-  Table,
-  TBody,
-  TD,
-  TH,
-  THead,
-  TR,
+  StatTile,
+  type Column,
+  useConfirm,
+  useToast,
 } from "@/components/ui";
+import { errorMessage, useResource } from "@/lib/hooks";
+import { fmtDateTime, relativeTime } from "@/lib/format";
 
 const PHONE_RE = /^255[0-9]{9}$/;
 
-function formatTimestamp(iso: string | null): string {
-  if (!iso) return "Never";
-  return new Date(iso).toLocaleString(undefined, {
-    dateStyle: "medium",
-    timeStyle: "short",
-  });
+type FormState = { email: string; phone: string; full_name: string; role: string; is_active: boolean };
+
+function UserDrawer({
+  open,
+  onClose,
+  user,
+  roles,
+  isSelf,
+  onSaved,
+}: {
+  open: boolean;
+  onClose: () => void;
+  user: UserAccount | null;
+  roles: RoleDetail[];
+  isSelf: boolean;
+  onSaved: () => void;
+}) {
+  const toast = useToast();
+  const editing = !!user;
+  const [f, setF] = useState<FormState>(() =>
+    user
+      ? { email: user.email, phone: user.phone ?? "", full_name: user.full_name ?? "", role: user.role, is_active: user.is_active }
+      : { email: "", phone: "", full_name: "", role: roles.find((r) => r.code === "VIEWER")?.code ?? roles[0]?.code ?? "VIEWER", is_active: true }
+  );
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    if (!editing && !f.email.trim()) return setError("Email is required.");
+    if ((!editing || f.phone.trim()) && !PHONE_RE.test(f.phone.trim())) return setError("Phone must be in 255XXXXXXXXX format.");
+    setSaving(true);
+    try {
+      if (editing && user) {
+        await api.updateUser(user.id, {
+          role: f.role,
+          full_name: f.full_name.trim(),
+          phone: f.phone.trim() || undefined,
+          is_active: f.is_active,
+        });
+        toast.success("User updated", user.email);
+      } else {
+        await api.createUser({ email: f.email.trim(), phone: f.phone.trim(), role: f.role, full_name: f.full_name.trim() || undefined });
+        toast.success("User created", "Their login details were sent by SMS.");
+      }
+      onSaved();
+      onClose();
+    } catch (err) {
+      setError(errorMessage(err, editing ? "Could not update user" : "Could not create user"));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Drawer
+      open={open}
+      onClose={onClose}
+      width="sm"
+      title={editing ? "Edit user" : "Add user"}
+      description={editing ? user?.email : "A temporary password is generated and sent by SMS with the portal link."}
+      footer={
+        <>
+          <Button variant="outline" onClick={onClose}>
+            Close
+          </Button>
+          <Button type="submit" form="user-form" loading={saving} icon={editing ? undefined : <Plus />}>
+            {editing ? "Save changes" : "Create user"}
+          </Button>
+        </>
+      }
+    >
+      <form id="user-form" onSubmit={submit} className="space-y-4" noValidate>
+        {error && <Alert tone="error">{error}</Alert>}
+        <Input
+          label="Email"
+          type="email"
+          value={f.email}
+          disabled={editing}
+          required={!editing}
+          onChange={(e) => setF({ ...f, email: e.target.value })}
+          data-autofocus={!editing || undefined}
+        />
+        <Input label="Full name" value={f.full_name} onChange={(e) => setF({ ...f, full_name: e.target.value })} />
+        <Input
+          label="Phone number"
+          value={f.phone}
+          required={!editing}
+          placeholder="255XXXXXXXXX"
+          hint="Used for the welcome SMS, login codes and password resets."
+          onChange={(e) => setF({ ...f, phone: e.target.value })}
+        />
+        <Select
+          label="Role"
+          value={f.role}
+          disabled={isSelf}
+          hint={isSelf ? "You cannot change your own role." : "See Roles & Permissions for what each role can do."}
+          onChange={(e) => setF({ ...f, role: e.target.value })}
+        >
+          {roles.map((r) => (
+            <option key={r.code} value={r.code}>
+              {r.label}
+            </option>
+          ))}
+        </Select>
+        {editing && (
+          <Checkbox
+            label="Active"
+            description={isSelf ? "You cannot deactivate your own account." : "Inactive users cannot sign in."}
+            checked={f.is_active}
+            disabled={isSelf}
+            onChange={(e) => setF({ ...f, is_active: e.target.checked })}
+          />
+        )}
+      </form>
+    </Drawer>
+  );
 }
 
 export default function ManageUsersPage() {
   const { user: currentUser, can } = useAuth();
-  const [users, setUsers] = useState<UserAccount[] | null>(null);
-  const [roles, setRoles] = useState<RoleDetail[]>([]);
-  const [message, setMessage] = useState<{ text: string; tone: "success" | "error" } | null>(null);
+  const toast = useToast();
+  const confirm = useConfirm();
+  const allowed = can("user:manage");
+  const users = useResource(allowed ? () => api.users() : null, [allowed]);
+  const roles = useResource(allowed ? () => api.roles() : null, [allowed]);
+  const [drawer, setDrawer] = useState<{ user: UserAccount | null } | null>(null);
+  const [busyId, setBusyId] = useState<number | null>(null);
 
-  const [showForm, setShowForm] = useState(false);
-  const [newEmail, setNewEmail] = useState("");
-  const [newPhone, setNewPhone] = useState("");
-  const [newFullName, setNewFullName] = useState("");
-  const [newRole, setNewRole] = useState("VIEWER");
-  const [creating, setCreating] = useState(false);
+  const roleLabel = useMemo(() => {
+    const m = new Map((roles.data ?? []).map((r) => [r.code, r.label]));
+    return (code: string) => m.get(code) ?? code.replace(/_/g, " ");
+  }, [roles.data]);
 
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [editRole, setEditRole] = useState("");
-  const [editFullName, setEditFullName] = useState("");
-  const [editPhone, setEditPhone] = useState("");
-  const [editActive, setEditActive] = useState(true);
-  const [resettingId, setResettingId] = useState<number | null>(null);
-
-  const refresh = useCallback(() => {
-    api.users().then(setUsers).catch(() => setUsers([]));
-    api.roles().then(setRoles).catch(() => setRoles([]));
-  }, []);
-
-  useEffect(() => {
-    refresh();
-  }, [refresh]);
-
-  async function onCreate(e: React.FormEvent) {
-    e.preventDefault();
-    setMessage(null);
-    if (!newEmail.trim() || !PHONE_RE.test(newPhone.trim())) {
-      setMessage({ text: "A valid email and phone (255XXXXXXXXX) are required.", tone: "error" });
-      return;
-    }
-    setCreating(true);
-    try {
-      await api.createUser({
-        email: newEmail.trim(),
-        phone: newPhone.trim(),
-        role: newRole,
-        full_name: newFullName.trim() || undefined,
-      });
-      setNewEmail("");
-      setNewPhone("");
-      setNewFullName("");
-      setNewRole("VIEWER");
-      setShowForm(false);
-      setMessage({ text: "User created — their login details were sent by SMS.", tone: "success" });
-      refresh();
-    } catch (err) {
-      setMessage({ text: err instanceof ApiError ? err.message : "Could not create user", tone: "error" });
-    } finally {
-      setCreating(false);
-    }
-  }
-
-  function startEdit(u: UserAccount) {
-    setEditingId(u.id);
-    setEditRole(u.role);
-    setEditFullName(u.full_name ?? "");
-    setEditPhone(u.phone ?? "");
-    setEditActive(u.is_active);
-    setMessage(null);
-  }
-
-  async function onSave(id: number) {
-    if (editPhone && !PHONE_RE.test(editPhone.trim())) {
-      setMessage({ text: "Phone must be in 255XXXXXXXXX format.", tone: "error" });
-      return;
-    }
-    try {
-      await api.updateUser(id, {
-        role: editRole,
-        full_name: editFullName.trim(),
-        phone: editPhone.trim() || undefined,
-        is_active: editActive,
-      });
-      setEditingId(null);
-      setMessage({ text: "User updated.", tone: "success" });
-      refresh();
-    } catch (err) {
-      setMessage({ text: err instanceof ApiError ? err.message : "Could not update user", tone: "error" });
-    }
-  }
-
-  async function onDelete(id: number, email: string) {
-    setMessage(null);
-    try {
-      await api.deleteUser(id);
-      setMessage({ text: `Removed "${email}".`, tone: "success" });
-      refresh();
-    } catch (err) {
-      setMessage({ text: err instanceof ApiError ? err.message : "Could not remove user", tone: "error" });
-    }
-  }
-
-  async function onResetPassword(u: UserAccount) {
-    setMessage(null);
-    setResettingId(u.id);
+  async function resetPassword(u: UserAccount) {
+    const ok = await confirm({
+      title: `Reset password for ${u.email}?`,
+      description: `A new temporary password is sent by SMS to ${u.phone}. Their current password stops working immediately.`,
+      confirmLabel: "Send new password",
+    });
+    if (ok === null) return;
+    setBusyId(u.id);
     try {
       await api.resetUserPassword(u.id);
-      setMessage({ text: `A new temporary password was sent to ${u.email} by SMS.`, tone: "success" });
-      refresh();
+      toast.success("Temporary password sent", `Sent by SMS to ${u.email}.`);
+      users.reload();
     } catch (err) {
-      setMessage({ text: err instanceof ApiError ? err.message : "Could not reset password", tone: "error" });
+      toast.error("Could not reset password", errorMessage(err));
     } finally {
-      setResettingId(null);
+      setBusyId(null);
     }
   }
 
-  if (!can("user:manage")) {
+  async function remove(u: UserAccount) {
+    const ok = await confirm({
+      title: `Remove ${u.email}?`,
+      description: "The account is deleted and can no longer sign in. This cannot be undone.",
+      confirmLabel: "Remove user",
+      tone: "danger",
+    });
+    if (ok === null) return;
+    setBusyId(u.id);
+    try {
+      await api.deleteUser(u.id);
+      toast.success("User removed", u.email);
+      users.reload();
+    } catch (err) {
+      toast.error("Could not remove user", errorMessage(err));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  const columns: Column<UserAccount>[] = [
+    {
+      id: "email",
+      header: "User",
+      accessor: (u) => `${u.full_name ?? ""} ${u.email}`,
+      cell: (u) => (
+        <div className="min-w-0">
+          <p className="truncate font-medium text-ink">
+            {u.full_name || u.email}
+            {u.id === currentUser?.id && <span className="ml-2 text-[11.5px] font-normal text-ink-faint">(you)</span>}
+          </p>
+          {u.full_name && <p className="truncate text-[12.5px] text-ink-faint">{u.email}</p>}
+        </div>
+      ),
+      hideable: false,
+    },
+    { id: "phone", header: "Phone", accessor: (u) => u.phone ?? "", cell: (u) => <span className="font-mono text-[12.5px] text-ink-muted">{u.phone ?? "—"}</span> },
+    { id: "role", header: "Role", accessor: (u) => u.role, cell: (u) => <Badge tone="brand">{roleLabel(u.role)}</Badge> },
+    {
+      id: "2fa",
+      header: "2FA",
+      accessor: (u) => (u.two_factor_enabled ? "On" : "Off"),
+      cell: (u) =>
+        u.two_factor_enabled ? (
+          <Badge tone="success">
+            <ShieldCheck className="h-3 w-3" aria-hidden="true" /> On
+          </Badge>
+        ) : (
+          <Badge tone="neutral">
+            <ShieldOff className="h-3 w-3" aria-hidden="true" /> Off
+          </Badge>
+        ),
+    },
+    {
+      id: "status",
+      header: "Status",
+      accessor: (u) => (u.is_active ? "Active" : "Inactive"),
+      cell: (u) => (
+        <Badge tone={u.is_active ? "success" : "neutral"} dot>
+          {u.is_active ? "Active" : "Inactive"}
+        </Badge>
+      ),
+    },
+    {
+      id: "last_login",
+      header: "Last login",
+      accessor: (u) => u.last_login_at ?? "",
+      cell: (u) =>
+        u.last_login_at ? (
+          <span className="whitespace-nowrap text-ink-muted" title={fmtDateTime(u.last_login_at)}>
+            {relativeTime(u.last_login_at)}
+          </span>
+        ) : (
+          <span className="text-ink-faint">Never</span>
+        ),
+    },
+    {
+      id: "client",
+      header: "Browser / IP",
+      defaultHidden: true,
+      accessor: (u) => `${u.last_login_browser ?? ""} ${u.last_login_ip ?? ""}`,
+      cell: (u) =>
+        u.last_login_browser || u.last_login_ip ? (
+          <span className="text-[12.5px] text-ink-faint">
+            {u.last_login_browser ?? "Unknown"}
+            {u.last_login_ip && <span className="font-mono"> · {u.last_login_ip}</span>}
+          </span>
+        ) : (
+          "—"
+        ),
+    },
+    {
+      id: "actions",
+      header: <span className="sr-only">Actions</span>,
+      menuLabel: "Actions",
+      hideable: false,
+      align: "right",
+      cell: (u) => (
+        <div className="flex justify-end gap-1">
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<KeyRound />}
+            loading={busyId === u.id}
+            disabled={!u.phone}
+            title={u.phone ? "Send a new temporary password by SMS" : "No phone on file"}
+            onClick={() => resetPassword(u)}
+          >
+            Reset
+          </Button>
+          <Button size="sm" variant="ghost" icon={<Pencil />} onClick={() => setDrawer({ user: u })} aria-label={`Edit ${u.email}`}>
+            Edit
+          </Button>
+          {u.id !== currentUser?.id && (
+            <Button size="icon-sm" variant="ghost" onClick={() => remove(u)} aria-label={`Remove ${u.email}`} className="hover:text-danger-ink">
+              <Trash2 className="h-4 w-4" />
+            </Button>
+          )}
+        </div>
+      ),
+    },
+  ];
+
+  if (!allowed) {
     return (
       <>
-        <PageHeader title="Manage Users" description="Create, edit and deactivate portal accounts." />
+        <PageHeader title="Users" description="Create, edit and deactivate portal accounts." />
         <Card>
           <EmptyState icon={<Users />} title="Restricted" description="Your role cannot manage user accounts." />
         </Card>
@@ -157,188 +316,69 @@ export default function ManageUsersPage() {
     );
   }
 
+  const list = users.data ?? [];
   return (
     <>
       <PageHeader
-        title="Manage Users"
-        description="Create, edit and deactivate portal accounts. Assign a role — see Roles &amp; Permissions to define what each role can do."
+        eyebrow="Administration"
+        title="Users"
+        description="Portal accounts and their roles. See Roles & Permissions to define what each role can do."
         action={
-          <Button icon={showForm ? <X /> : <Plus />} onClick={() => setShowForm((v) => !v)}>
-            {showForm ? "Cancel" : "Add User"}
+          <Button icon={<Plus />} onClick={() => setDrawer({ user: null })} disabled={!roles.data}>
+            Add user
           </Button>
         }
       />
 
-      {message && (
-        <Alert tone={message.tone === "success" ? "success" : "error"} className="mb-5">
-          {message.text}
-        </Alert>
+      {users.data && (
+        <div className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <StatTile label="Accounts" value={list.length.toLocaleString()} icon={<UserCog />} />
+          <StatTile label="Active" value={list.filter((u) => u.is_active).length.toLocaleString()} tone="success" />
+          <StatTile label="Two-factor on" value={list.filter((u) => u.two_factor_enabled).length.toLocaleString()} icon={<ShieldCheck />} />
+          <StatTile label="Never signed in" value={list.filter((u) => !u.last_login_at).length.toLocaleString()} />
+        </div>
       )}
 
       <Card padded={false}>
-        {showForm && (
-          <form onSubmit={onCreate} className="grid grid-cols-1 gap-3 border-b border-line p-6 sm:grid-cols-2 lg:grid-cols-4">
-            <Input label="Email" type="email" value={newEmail} onChange={(e) => setNewEmail(e.target.value)} />
-            <Input
-              label="Phone number"
-              value={newPhone}
-              onChange={(e) => setNewPhone(e.target.value)}
-              placeholder="255XXXXXXXXX"
-              hint="Used for the welcome SMS, login OTP and password resets"
-            />
-            <Input label="Full name (optional)" value={newFullName} onChange={(e) => setNewFullName(e.target.value)} />
-            <div className="flex items-end gap-2">
-              <div className="flex-1">
-                <Select label="Role" value={newRole} onChange={(e) => setNewRole(e.target.value)}>
-                  {roles.map((r) => (
-                    <option key={r.code} value={r.code}>
-                      {r.label}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-              <Button type="submit" loading={creating} icon={<Plus />}>
-                Create
-              </Button>
-            </div>
-            <p className="col-span-full text-[13px] text-ink-faint">
-              A temporary password is generated automatically and sent by SMS with the portal link — no
-              password is set here.
-            </p>
-          </form>
-        )}
-
-        {!users ? (
-          <div className="px-6 py-6 text-[13.5px] text-ink-muted">Loading...</div>
-        ) : users.length === 0 ? (
-          <EmptyState icon={<Users />} title="No users yet" />
+        {users.error && !users.data ? (
+          <ErrorState error={users.error} onRetry={users.reload} />
         ) : (
-          <div className="overflow-x-auto">
-            <Table>
-              <THead>
-                <TR>
-                  <TH>Email</TH>
-                  <TH>Full name</TH>
-                  <TH>Phone</TH>
-                  <TH>Role</TH>
-                  <TH>2FA</TH>
-                  <TH>Status</TH>
-                  <TH>Last login</TH>
-                  <TH>Browser / IP</TH>
-                  <TH />
-                </TR>
-              </THead>
-              <TBody>
-                {users.map((u) =>
-                  editingId === u.id ? (
-                    <TR key={u.id} className="bg-brand-50/60">
-                      <TD className="text-ink-muted">{u.email}</TD>
-                      <TD>
-                        <Input value={editFullName} onChange={(e) => setEditFullName(e.target.value)} />
-                      </TD>
-                      <TD>
-                        <Input value={editPhone} onChange={(e) => setEditPhone(e.target.value)} placeholder="255XXXXXXXXX" />
-                      </TD>
-                      <TD>
-                        <Select value={editRole} onChange={(e) => setEditRole(e.target.value)} disabled={u.id === currentUser?.id}>
-                          {roles.map((r) => (
-                            <option key={r.code} value={r.code}>
-                              {r.label}
-                            </option>
-                          ))}
-                        </Select>
-                      </TD>
-                      <TD className="text-ink-faint">—</TD>
-                      <TD>
-                        <Checkbox
-                          label="Active"
-                          checked={editActive}
-                          disabled={u.id === currentUser?.id}
-                          onChange={(e) => setEditActive(e.target.checked)}
-                        />
-                      </TD>
-                      <TD className="text-ink-faint">—</TD>
-                      <TD className="text-ink-faint">—</TD>
-                      <TD>
-                        <div className="flex justify-end gap-2">
-                          <Button size="sm" onClick={() => onSave(u.id)}>
-                            Save
-                          </Button>
-                          <Button size="sm" variant="ghost" onClick={() => setEditingId(null)}>
-                            Cancel
-                          </Button>
-                        </div>
-                      </TD>
-                    </TR>
-                  ) : (
-                    <TR key={u.id}>
-                      <TD className="font-medium">
-                        {u.email}
-                        {u.id === currentUser?.id && <span className="ml-2 text-[11.5px] text-ink-faint">(you)</span>}
-                      </TD>
-                      <TD className="text-ink-muted">{u.full_name ?? "—"}</TD>
-                      <TD className="font-mono text-[13px] text-ink-muted">{u.phone ?? "—"}</TD>
-                      <TD>
-                        <Badge tone="brand">{u.role.replace(/_/g, " ")}</Badge>
-                      </TD>
-                      <TD>
-                        {u.two_factor_enabled ? (
-                          <Badge tone="success">
-                            <ShieldCheck className="mr-1 inline h-3 w-3" />
-                            On
-                          </Badge>
-                        ) : (
-                          <Badge tone="neutral">
-                            <ShieldOff className="mr-1 inline h-3 w-3" />
-                            Off
-                          </Badge>
-                        )}
-                      </TD>
-                      <TD>
-                        <Badge tone={u.is_active ? "success" : "neutral"}>{u.is_active ? "Active" : "Inactive"}</Badge>
-                      </TD>
-                      <TD className="whitespace-nowrap text-ink-muted">{formatTimestamp(u.last_login_at)}</TD>
-                      <TD className="text-ink-faint">
-                        {u.last_login_browser || u.last_login_ip ? (
-                          <span>
-                            {u.last_login_browser ?? "Unknown"}
-                            {u.last_login_ip && <span className="font-mono"> · {u.last_login_ip}</span>}
-                          </span>
-                        ) : (
-                          "—"
-                        )}
-                      </TD>
-                      <TD>
-                        <div className="flex justify-end gap-2">
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            icon={<KeyRound />}
-                            loading={resettingId === u.id}
-                            disabled={!u.phone}
-                            title={u.phone ? "Send a new temporary password by SMS" : "No phone on file"}
-                            onClick={() => onResetPassword(u)}
-                          >
-                            Reset
-                          </Button>
-                          <Button size="sm" variant="ghost" icon={<Pencil />} onClick={() => startEdit(u)}>
-                            Edit
-                          </Button>
-                          {u.id !== currentUser?.id && (
-                            <Button size="sm" variant="danger" icon={<Trash2 />} onClick={() => onDelete(u.id, u.email)}>
-                              Remove
-                            </Button>
-                          )}
-                        </div>
-                      </TD>
-                    </TR>
-                  )
-                )}
-              </TBody>
-            </Table>
-          </div>
+          <DataTable
+            id="users"
+            data={users.data}
+            loading={users.loading}
+            columns={columns}
+            rowKey={(u) => u.id}
+            searchPlaceholder="Search users…"
+            initialSort={{ id: "email", desc: false }}
+            filters={[
+              { id: "role", label: "Role", options: (roles.data ?? []).map((r) => ({ value: r.code, label: r.label })) },
+              {
+                id: "status",
+                label: "Status",
+                options: [
+                  { value: "Active", label: "Active" },
+                  { value: "Inactive", label: "Inactive" },
+                ],
+              },
+            ]}
+            empty={<EmptyState icon={<Users />} title="No users yet" description="Add the first operator account." />}
+            caption="Portal users"
+          />
         )}
       </Card>
+
+      {drawer && roles.data && (
+        <UserDrawer
+          key={drawer.user?.id ?? "new"}
+          open
+          onClose={() => setDrawer(null)}
+          user={drawer.user}
+          roles={roles.data}
+          isSelf={drawer.user?.id === currentUser?.id}
+          onSaved={users.reload}
+        />
+      )}
     </>
   );
 }

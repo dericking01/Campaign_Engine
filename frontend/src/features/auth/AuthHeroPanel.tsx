@@ -1,30 +1,31 @@
 import Image from "next/image";
-import { Activity, ShieldCheck, Zap } from "lucide-react";
+import { CalendarClock, ShieldCheck, Sparkles, Activity } from "lucide-react";
 
-const STATS = [
-  { icon: Activity, label: "Customers reachable", value: "17M+" },
-  { icon: Zap, label: "Dispatch throughput", value: "200 TPS" },
-  { icon: ShieldCheck, label: "DND & consent", value: "Always enforced" },
+const CAPABILITIES = [
+  { icon: ShieldCheck, title: "Consent first", body: "DND, subscriber and frequency protections enforced on every send." },
+  { icon: CalendarClock, title: "Planned, approved, on time", body: "Campaign plans bind content, audience and schedule before anything runs." },
+  { icon: Activity, title: "Live execution control", body: "Throughput, progress and kill switches in one place." },
+  { icon: Sparkles, title: "Intelligence that tells the truth", body: "Attribution with explicit data sources, never invented numbers." },
 ];
 
-/** Left-side hero of the split-screen login layout. The logo's "afya"
- * wordmark is dark teal, which would disappear directly on this dark
- * background - so it sits in a small white card instead, exactly as it
- * would on any light surface, while the panel itself carries the brand
- * through color, not the raster logo. */
+/** Left-side brand panel of the split-screen auth layout. A fixed brand
+ * surface (deep teal) in both themes; the raster logo sits on a white
+ * tile because its "afya" wordmark is dark teal. Qualitative only - no
+ * numbers that are not read from the backend. */
 export function AuthHeroPanel() {
   return (
-    <div className="relative hidden h-full flex-col justify-between overflow-hidden bg-brand-900 px-12 py-12 text-white lg:flex xl:px-16">
-      {/* Decorative depth: soft radial glows + a faint dotted grid. Restrained
-          on purpose - texture, not noise. */}
-      <div className="pointer-events-none absolute inset-0">
-        <div className="absolute -left-24 -top-24 h-[420px] w-[420px] rounded-full bg-lime-400/20 blur-[110px]" />
-        <div className="absolute -bottom-32 -right-16 h-[380px] w-[380px] rounded-full bg-brand-500/30 blur-[100px]" />
+    <div className="relative hidden h-full flex-col justify-between overflow-hidden bg-gradient-to-br from-brand-800 via-brand-900 to-brand-950 px-12 py-12 text-white lg:flex xl:px-16">
+      <div className="pointer-events-none absolute inset-0" aria-hidden="true">
+        <div className="absolute -left-24 -top-32 h-[460px] w-[460px] rounded-full bg-lime-400/20 blur-[120px]" />
+        <div className="absolute -bottom-40 -right-24 h-[420px] w-[420px] rounded-full bg-brand-400/30 blur-[110px]" />
         <div
-          className="absolute inset-0 opacity-[0.07]"
+          className="absolute inset-0 opacity-[0.06]"
           style={{
-            backgroundImage: "radial-gradient(circle, white 1px, transparent 1px)",
-            backgroundSize: "28px 28px",
+            backgroundImage:
+              "linear-gradient(to right, white 1px, transparent 1px), linear-gradient(to bottom, white 1px, transparent 1px)",
+            backgroundSize: "44px 44px",
+            maskImage: "radial-gradient(ellipse at 30% 40%, black 40%, transparent 75%)",
+            WebkitMaskImage: "radial-gradient(ellipse at 30% 40%, black 40%, transparent 75%)",
           }}
         />
       </div>
@@ -35,35 +36,31 @@ export function AuthHeroPanel() {
         </div>
       </div>
 
-      <div className="relative max-w-md animate-slide-up">
-        <p className="mb-3 text-[13px] font-medium uppercase tracking-[0.14em] text-lime-300">
+      <div className="relative max-w-lg animate-slide-up">
+        <p className="mb-4 inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/[0.06] px-3 py-1 text-[12px] font-medium uppercase tracking-[0.14em] text-lime-300">
+          <span className="h-1.5 w-1.5 rounded-full bg-lime-400" aria-hidden="true" />
           Campaign Engine
         </p>
-        <h1 className="text-[34px] font-semibold leading-[1.15] tracking-tight xl:text-[40px]">
-          Reach the right patients, at the right scale.
+        <h1 className="text-[36px] font-semibold leading-[1.1] tracking-[-0.02em] xl:text-[42px]">
+          Reach the right patients,
+          <span className="block bg-gradient-to-r from-lime-300 to-lime-100 bg-clip-text text-transparent">with care and control.</span>
         </h1>
         <p className="mt-4 text-[15px] leading-relaxed text-white/70">
-          One platform to import, validate, and run SMS, IVR, and Doctor campaigns across
-          millions of customers - with DND, consent, and delivery rate under full control.
+          Import, validate, plan and run SMS, IVR and Doctor campaigns, with every protection on by default.
         </p>
 
-        <dl className="mt-10 grid grid-cols-1 gap-3.5 sm:grid-cols-3">
-          {STATS.map(({ icon: Icon, label, value }) => (
-            <div
-              key={label}
-              className="rounded-xl border border-white/10 bg-white/[0.04] px-4 py-3.5 backdrop-blur-sm"
-            >
+        <ul className="mt-10 grid grid-cols-1 gap-3 xl:grid-cols-2">
+          {CAPABILITIES.map(({ icon: Icon, title, body }) => (
+            <li key={title} className="rounded-xl border border-white/10 bg-white/[0.05] px-4 py-3.5 backdrop-blur-sm">
               <Icon className="mb-2 h-4 w-4 text-lime-300" aria-hidden="true" />
-              <dd className="text-[17px] font-semibold leading-none">{value}</dd>
-              <dt className="mt-1.5 text-[12px] leading-tight text-white/55">{label}</dt>
-            </div>
+              <p className="text-[14px] font-semibold leading-snug">{title}</p>
+              <p className="mt-1 text-[12.5px] leading-snug text-white/60">{body}</p>
+            </li>
           ))}
-        </dl>
+        </ul>
       </div>
 
-      <p className="relative text-[12.5px] text-white/40">
-        &copy; {new Date().getFullYear()} AfyaCall · Daktari Kiganjani
-      </p>
+      <p className="relative text-[12.5px] text-white/45">&copy; {new Date().getFullYear()} AfyaCall · Daktari Kiganjani</p>
     </div>
   );
 }
