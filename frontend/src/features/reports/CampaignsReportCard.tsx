@@ -1,81 +1,155 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { Download } from "lucide-react";
-import { api, ApiError, downloadFile } from "@/services/api";
+import { useState } from "react";
+import { Calculator, Download } from "lucide-react";
+import { api, downloadFile } from "@/services/api";
 import { useAuth } from "@/features/auth/AuthProvider";
-import { Alert, Button, Card, CardHeader, Input, Select, Table, TBody, TD, TH, THead, TR } from "@/components/ui";
+import { Button, Card, CardHeader, DataTable, EmptyState, ErrorState, Input, Select, StatTile, useToast, type Column } from "@/components/ui";
+import { errorMessage, useResource } from "@/lib/hooks";
+import { fmtNumber, fmtPct } from "@/lib/format";
 
 type Row = Record<string, string | number | boolean | null>;
 
-/** Per-campaign totals over a period, a configurable engagement window
- * for one run (recomputed on request), and CSV exports. */
+const NUM_COLS: [string, string][] = [
+  ["runs", "Runs"],
+  ["messages", "Messages"],
+  ["accepted", "Accepted"],
+  ["failed", "Failed"],
+  ["ambiguous", "Ambiguous"],
+  ["suppressed", "Suppressed"],
+];
+
+const num = (v: unknown): number | null => (v === null || v === undefined || v === "" ? null : Number(v));
+
+/** Per-campaign outcomes over a period, a configurable engagement window
+ * for one run (recomputed on request), and CSV export. */
 export function CampaignsReportCard() {
   const { can } = useAuth();
+  const toast = useToast();
   const [days, setDays] = useState("30");
-  const [rows, setRows] = useState<Row[] | null>(null);
+  const rows = useResource(() => api.campaignsReport(Number(days)) as Promise<Row[]>, [days]);
   const [runId, setRunId] = useState("");
-  const [window, setWindow] = useState("7");
+  const [windowDays, setWindowDays] = useState("7");
   const [eng, setEng] = useState<Record<string, unknown> | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-
-  useEffect(() => {
-    api.campaignsReport(Number(days)).then((r) => setRows(r as Row[])).catch(() => setRows([]));
-  }, [days]);
+  const [computing, setComputing] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
   async function loadEngagement() {
-    setErr(null);
+    setComputing(true);
     try {
-      setEng(await api.runEngagement(Number(runId), Number(window)));
+      setEng(await api.runEngagement(Number(runId), Number(windowDays)));
     } catch (e) {
-      setErr(e instanceof ApiError ? e.message : "Could not compute engagement");
+      toast.error("Could not compute engagement", errorMessage(e));
+    } finally {
+      setComputing(false);
     }
   }
 
+  async function onExport() {
+    setExporting(true);
+    try {
+      await downloadFile(`/reports/campaigns/export.csv?days=${days}`, `campaigns_${days}d.csv`);
+      toast.success("Export started", `campaigns_${days}d.csv`);
+    } catch (e) {
+      toast.error("Export failed", errorMessage(e));
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  const columns: Column<Row>[] = [
+    {
+      id: "name",
+      header: "Campaign",
+      accessor: (r) => String(r.name ?? ""),
+      cell: (r) => <span className="font-medium text-ink">{String(r.name ?? "—")}</span>,
+      hideable: false,
+    },
+    ...NUM_COLS.map(([k, label]) => ({
+      id: k,
+      header: label,
+      align: "right" as const,
+      searchable: false,
+      accessor: (r: Row) => num(r[k]),
+      cell: (r: Row) => fmtNumber(num(r[k])),
+    })),
+  ];
+
   const chat = (eng?.chat ?? {}) as Record<string, unknown>;
   const prov = (eng?.provider ?? {}) as Record<string, unknown>;
+
   return (
-    <Card className="mb-5">
-      <CardHeader title="Campaign outcomes"
-        description="Gateway acceptance (not handset delivery), failures, ambiguous outcomes and suppressions per campaign." />
-      {err && <Alert tone="error" className="mb-3">{err}</Alert>}
-      <div className="mb-3 flex flex-wrap items-end gap-2">
-        <div className="w-40">
-          <Select label="Period" value={days} onChange={(e) => setDays(e.target.value)}>
-            {["7", "30", "90", "365"].map((d) => <option key={d} value={d}>Last {d} days</option>)}
-          </Select>
-        </div>
-        {can("reports:export") && (
-          <Button size="sm" variant="outline" icon={<Download />}
-            onClick={() => downloadFile(`/reports/campaigns/export.csv?days=${days}`, `campaigns_${days}d.csv`).catch((e) => setErr(String(e.message)))}>
-            Export CSV
-          </Button>
-        )}
+    <Card className="mb-6" padded={false}>
+      <div className="p-5 pb-0 sm:p-6 sm:pb-0">
+        <CardHeader
+          title="Campaign outcomes"
+          description="Gateway acceptance (not handset delivery), failures, ambiguous outcomes and suppressions per campaign."
+          action={
+            <>
+              <Select size="sm" aria-label="Period" value={days} onChange={(e) => setDays(e.target.value)} wrapperClassName="w-40">
+                {["7", "30", "90", "365"].map((d) => (
+                  <option key={d} value={d}>
+                    Last {d} days
+                  </option>
+                ))}
+              </Select>
+              {can("reports:export") && (
+                <Button size="sm" variant="outline" icon={<Download />} loading={exporting} onClick={onExport}>
+                  Export CSV
+                </Button>
+              )}
+            </>
+          }
+        />
       </div>
-      {rows && rows.length > 0 && (
-        <Table>
-          <THead><TR>{["Campaign", "Runs", "Messages", "Accepted", "Failed", "Ambiguous", "Suppressed"].map((h) => <TH key={h}>{h}</TH>)}</TR></THead>
-          <TBody>{rows.map((r) => (
-            <TR key={String(r.campaign_id)}>
-              <TD className="font-medium">{String(r.name)}</TD>
-              {["runs", "messages", "accepted", "failed", "ambiguous", "suppressed"].map((k) => <TD key={k}>{Number(r[k] ?? 0).toLocaleString()}</TD>)}
-            </TR>
-          ))}</TBody>
-        </Table>
+      {rows.error && !rows.data ? (
+        <ErrorState compact error={rows.error} onRetry={rows.reload} />
+      ) : (
+        <DataTable
+          id="report-campaign-outcomes"
+          data={rows.data}
+          loading={rows.loading}
+          columns={columns}
+          rowKey={(r) => String(r.campaign_id)}
+          searchPlaceholder="Search campaigns…"
+          initialSort={{ id: "messages", desc: true }}
+          pageSize={10}
+          empty={<EmptyState compact title="No campaign activity in this period" />}
+        />
       )}
-      <div className="mt-5 border-t border-line pt-4">
-        <p className="mb-2 text-[12.5px] font-medium text-ink-muted">Engagement window for one run (chatbot and provider activity of the audience; correlation, not causation)</p>
-        <div className="flex flex-wrap items-end gap-2">
-          <div className="w-32"><Input label="Run ID" value={runId} onChange={(e) => setRunId(e.target.value)} /></div>
-          <div className="w-32"><Input label="Window (days)" type="number" min={1} max={60} value={window} onChange={(e) => setWindow(e.target.value)} /></div>
-          <Button size="sm" variant="outline" onClick={loadEngagement} disabled={!runId}>Compute</Button>
+
+      <div className="border-t border-line p-5 sm:p-6">
+        <p className="text-[13.5px] font-semibold text-ink">Engagement window for one run</p>
+        <p className="mt-0.5 text-[12.5px] text-ink-muted">
+          Chatbot and provider activity of the run&apos;s audience within the window. Correlation, not causation.
+        </p>
+        <div className="mt-3 flex flex-wrap items-end gap-3">
+          <Input size="sm" wrapperClassName="w-32" label="Run ID" inputMode="numeric" value={runId} onChange={(e) => setRunId(e.target.value)} />
+          <Input
+            size="sm"
+            wrapperClassName="w-36"
+            label="Window (days)"
+            type="number"
+            min={1}
+            max={60}
+            value={windowDays}
+            onChange={(e) => setWindowDays(e.target.value)}
+          />
+          <Button size="sm" variant="outline" icon={<Calculator />} loading={computing} onClick={loadEngagement} disabled={!runId}>
+            Compute
+          </Button>
         </div>
         {eng && (
-          <div className="mt-3 grid grid-cols-2 gap-3 text-[12.5px] sm:grid-cols-4">
-            <div>Chat APU / HGU: <b>{String(chat.apu ?? "—")} / {String(chat.hgu ?? "—")}</b></div>
-            <div>Chat engagement rate: <b>{chat.engagement_rate != null ? `${(Number(chat.engagement_rate) * 100).toFixed(2)}%` : "—"}</b></div>
-            <div>Provider engaged: <b>{String(prov.engaged_count ?? "—")}</b> ({prov.engagement_rate != null ? `${(Number(prov.engagement_rate) * 100).toFixed(2)}%` : "—"})</div>
-            <div>Window: {String(eng.window_days)} days</div>
+          <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <StatTile size="sm" label="Chat APU / HGU" value={`${fmtNumber(num(chat.apu))} / ${fmtNumber(num(chat.hgu))}`} />
+            <StatTile size="sm" label="Chat engagement rate" value={fmtPct(num(chat.engagement_rate), 2)} />
+            <StatTile
+              size="sm"
+              label="Provider engaged"
+              value={fmtNumber(num(prov.engaged_count))}
+              hint={`${fmtPct(num(prov.engagement_rate), 2)} of audience`}
+            />
+            <StatTile size="sm" label="Window" value={`${String(eng.window_days ?? windowDays)} days`} />
           </div>
         )}
       </div>

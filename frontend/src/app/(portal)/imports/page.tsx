@@ -1,205 +1,139 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import {
-  AlertTriangle,
-  CheckCircle2,
-  FileText,
-  FolderSearch,
-  RefreshCcw,
-  UploadCloud,
-} from "lucide-react";
-import { api, ApiError } from "@/services/api";
+import { useState } from "react";
+import { FileText, FolderSearch, Save, UploadCloud } from "lucide-react";
+import { api } from "@/services/api";
 import { useAuth } from "@/features/auth/AuthProvider";
-import type { DropFile, ImportPreview, ImportProfile, ImportSummary } from "@/types";
+import { ImportDetail } from "@/features/imports/ImportDetail";
+import type { DropFile, ImportProfile, ImportSummary } from "@/types";
 import { PageHeader } from "@/components/PageHeader";
 import {
-  Alert,
   Badge,
   Button,
   Card,
   CardHeader,
+  DataTable,
   EmptyState,
+  ErrorState,
   Input,
+  Segmented,
   Select,
-  Table,
-  TBody,
-  TD,
-  TH,
-  THead,
-  TR,
+  useToast,
+  type Column,
 } from "@/components/ui";
 import { cn } from "@/lib/cn";
-
-const STAT_LABELS: { key: keyof ImportPreview; label: string; tone: string }[] = [
-  { key: "total_rows", label: "Total rows", tone: "text-ink" },
-  { key: "valid_rows", label: "Valid", tone: "text-lime-700" },
-  { key: "invalid_rows", label: "Invalid", tone: "text-red-600" },
-  { key: "duplicate_rows", label: "Duplicates", tone: "text-amber-600" },
-];
-
-const RETRIABLE_STATUSES = ["IMPORT_CREATED", "UPLOADED", "VALIDATING", "FAILED"];
+import { errorMessage, useResource } from "@/lib/hooks";
+import { fmtDateTime, fmtNumber } from "@/lib/format";
 
 export default function ImportsPage() {
   const { can } = useAuth();
-  const [imports, setImports] = useState<ImportSummary[] | null>(null);
+  const toast = useToast();
+  const imports = useResource(() => api.imports() as Promise<ImportSummary[]>, []);
+  const profiles = useResource(() => api.importProfiles(), []);
+  const bases = useResource(() => api.bases() as Promise<{ id: number; name: string }[]>, []);
   const [dropFiles, setDropFiles] = useState<DropFile[] | null>(null);
+  const [scanning, setScanning] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [message, setMessage] = useState<{ text: string; tone: "success" | "error" } | null>(null);
+  const [dragging, setDragging] = useState(false);
   const [selectedId, setSelectedId] = useState<number | null>(null);
-  const [preview, setPreview] = useState<ImportPreview | null>(null);
-  const [newBaseName, setNewBaseName] = useState("");
-  const [dndListName, setDndListName] = useState("");
   const [uploadKind, setUploadKind] = useState<"BASE" | "DND">("BASE");
-  const [profiles, setProfiles] = useState<ImportProfile[]>([]);
   const [profileId, setProfileId] = useState("");
-  const [basesList, setBasesList] = useState<{ id: number; name: string }[]>([]);
-  const [targetBaseId, setTargetBaseId] = useState("");
   const [pf, setPf] = useState({ name: "", delimiter: ",", msisdn: "", territory: "" });
-
-  useEffect(() => {
-    api.importProfiles().then(setProfiles).catch(() => setProfiles([]));
-    api.bases().then((b) => setBasesList(b as { id: number; name: string }[])).catch(() => setBasesList([]));
-  }, []);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [creatingFrom, setCreatingFrom] = useState<string | null>(null);
 
   async function onSaveProfile() {
+    setSavingProfile(true);
     try {
-      await api.saveImportProfile({ name: pf.name, delimiter: pf.delimiter, encoding: "utf-8",
-        by_header: { msisdn: pf.msisdn, ...(pf.territory ? { territory: pf.territory } : {}) }, by_position: {} });
-      setMessage({ text: `Import profile "${pf.name}" saved.`, tone: "success" });
+      const body: Omit<ImportProfile, "id"> = {
+        name: pf.name,
+        delimiter: pf.delimiter,
+        encoding: "utf-8",
+        by_header: { msisdn: pf.msisdn, ...(pf.territory ? { territory: pf.territory } : {}) },
+        by_position: {},
+      };
+      await api.saveImportProfile(body);
+      toast.success(`Import profile "${pf.name}" saved`);
       setPf({ name: "", delimiter: ",", msisdn: "", territory: "" });
-      api.importProfiles().then(setProfiles);
+      profiles.reload();
     } catch (err) {
-      setMessage({ text: err instanceof ApiError ? err.message : "Could not save profile", tone: "error" });
+      toast.error("Could not save profile", errorMessage(err));
+    } finally {
+      setSavingProfile(false);
     }
   }
 
-  async function onRetryCommit() {
-    if (selectedId == null || preview == null) return;
-    try {
-      await api.retryCommit(selectedId, preview.import_kind === "DND" ? { dnd_list_name: dndListName.trim() }
-        : { base_id: Number(targetBaseId) || undefined });
-      setMessage({ text: `Commit of import #${selectedId} retried.`, tone: "success" });
-      refreshImports();
-    } catch (err) {
-      setMessage({ text: err instanceof ApiError ? err.message : "Retry commit failed", tone: "error" });
-    }
-  }
-
-  const refreshImports = useCallback(() => {
-    api.imports().then((data) => setImports(data as ImportSummary[])).catch(() => setImports([]));
-  }, []);
-
-  useEffect(() => {
-    refreshImports();
-  }, [refreshImports]);
-
-  useEffect(() => {
-    if (selectedId == null) {
-      setPreview(null);
-      return;
-    }
-    const poll = () => api.previewImport(selectedId).then((p) => setPreview(p as ImportPreview));
-    poll();
-    const interval = setInterval(poll, 3000);
-    return () => clearInterval(interval);
-  }, [selectedId]);
-
-  async function onUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  async function upload(file: File) {
     setUploading(true);
-    setMessage(null);
     try {
       const result = await api.uploadImport(file, uploadKind, profileId ? Number(profileId) : undefined);
-      setMessage({
-        text: `Upload accepted as import #${result.id} (${uploadKind}) — staging in progress.`,
-        tone: "success",
-      });
-      refreshImports();
+      toast.success(`Upload accepted as import #${result.id}`, `${uploadKind} import — staging in progress.`);
+      imports.reload();
       setSelectedId(result.id);
     } catch (err) {
-      setMessage({ text: err instanceof ApiError ? err.message : "Upload failed", tone: "error" });
+      toast.error("Upload failed", errorMessage(err));
     } finally {
       setUploading(false);
-      e.target.value = "";
     }
   }
 
   async function onScanDropPath() {
+    setScanning(true);
     try {
-      const files = await api.scanDropPath();
-      setDropFiles(files as DropFile[]);
+      setDropFiles(await api.scanDropPath());
     } catch (err) {
-      setMessage({
-        text: err instanceof ApiError ? err.message : "Could not scan drop path",
-        tone: "error",
-      });
+      toast.error("Could not scan the drop path", errorMessage(err));
+    } finally {
+      setScanning(false);
     }
   }
 
   async function onCreateFromDrop(filename: string) {
+    setCreatingFrom(filename);
     try {
       const result = await api.createFromDrop(filename, uploadKind, profileId ? Number(profileId) : undefined);
-      setMessage({
-        text: `Import #${result.id} (${uploadKind}) created from ${filename} — staging in progress.`,
-        tone: "success",
-      });
-      refreshImports();
+      toast.success(`Import #${result.id} created from ${filename}`, `${uploadKind} import — staging in progress.`);
+      imports.reload();
       setSelectedId(result.id);
     } catch (err) {
-      setMessage({ text: err instanceof ApiError ? err.message : "Could not create import", tone: "error" });
+      toast.error("Could not create import", errorMessage(err));
+    } finally {
+      setCreatingFrom(null);
     }
   }
 
-  async function onApprove() {
-    if (selectedId == null || preview == null) return;
-    try {
-      if (preview.import_kind === "DND") {
-        if (!dndListName.trim()) return;
-        await api.approveImport(selectedId, { dnd_list_name: dndListName.trim() });
-        setMessage({
-          text: `Import #${selectedId} approved — committing to DND list "${dndListName}".`,
-          tone: "success",
-        });
-      } else {
-        if (!targetBaseId && !newBaseName.trim()) return;
-        await api.approveImport(selectedId, targetBaseId ? { base_id: Number(targetBaseId) } : { new_base_name: newBaseName.trim() });
-        setMessage({
-          text: `Import #${selectedId} approved — committing ${targetBaseId ? "a new version of the existing base" : `to new base "${newBaseName}"`}.`,
-          tone: "success",
-        });
-      }
-      refreshImports();
-    } catch (err) {
-      setMessage({ text: err instanceof ApiError ? err.message : "Approve failed", tone: "error" });
-    }
-  }
+  const columns: Column<ImportSummary>[] = [
+    {
+      id: "file",
+      header: "File",
+      accessor: (i) => i.original_filename ?? "",
+      cell: (i) => <span className="font-medium text-ink">{i.original_filename ?? "—"}</span>,
+      hideable: false,
+    },
+    { id: "kind", header: "Kind", accessor: (i) => i.import_kind, cell: (i) => <Badge tone="neutral">{i.import_kind}</Badge> },
+    { id: "source", header: "Source", accessor: (i) => i.source_type, cell: (i) => <span className="text-ink-muted">{i.source_type.replace("_", " ").toLowerCase()}</span> },
+    { id: "status", header: "Status", accessor: (i) => i.status, cell: (i) => <Badge dot>{i.status}</Badge> },
+    { id: "valid", header: "Valid", accessor: (i) => i.valid_rows, align: "right", cell: (i) => fmtNumber(i.valid_rows) },
+    { id: "invalid", header: "Invalid", accessor: (i) => i.invalid_rows, align: "right", cell: (i) => fmtNumber(i.invalid_rows) },
+    { id: "dup", header: "Duplicates", accessor: (i) => i.duplicate_rows, align: "right", cell: (i) => fmtNumber(i.duplicate_rows) },
+    { id: "created", header: "Created", accessor: (i) => i.created_at, searchable: false, cell: (i) => <span className="whitespace-nowrap text-ink-muted">{fmtDateTime(i.created_at)}</span> },
+    {
+      id: "actions",
+      header: <span className="sr-only">Actions</span>,
+      menuLabel: "Actions",
+      hideable: false,
+      align: "right",
+      cell: (i) => (
+        <Button size="sm" variant="ghost" onClick={() => setSelectedId(i.id)}>
+          Open
+        </Button>
+      ),
+    },
+  ];
 
-  async function onRetryStaging() {
-    if (selectedId == null) return;
-    try {
-      await api.retryStaging(selectedId);
-      setMessage({
-        text: `Import #${selectedId} staging retriggered — any partial data from an interrupted attempt is discarded and the file is re-streamed from scratch.`,
-        tone: "success",
-      });
-      refreshImports();
-    } catch (err) {
-      setMessage({ text: err instanceof ApiError ? err.message : "Retry failed", tone: "error" });
-    }
-  }
-
-  async function onReject() {
-    if (selectedId == null) return;
-    try {
-      await api.rejectImport(selectedId);
-      setMessage({ text: `Import #${selectedId} rejected.`, tone: "success" });
-      refreshImports();
-    } catch (err) {
-      setMessage({ text: err instanceof ApiError ? err.message : "Reject failed", tone: "error" });
-    }
-  }
+  const statusOptions = Array.from(new Set((imports.data ?? []).map((i) => i.status)))
+    .sort()
+    .map((s) => ({ value: s, label: s.replace(/_/g, " ") }));
 
   return (
     <>
@@ -208,324 +142,200 @@ export default function ImportsPage() {
         description="Upload a TXT/CSV base or DND file, or trigger a controlled server-drop import. Nothing commits to production data until you explicitly approve it."
       />
 
-      {message && (
-        <Alert tone={message.tone === "success" ? "success" : "error"} className="mb-5">
-          {message.text}
-        </Alert>
-      )}
-
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-        <Card>
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
+        <Card className="lg:col-span-3">
           <CardHeader
-            title="Import kind"
-            description="Applies to both upload and server-drop below. DND reuses the exact same staging pipeline — only the commit target differs."
+            title="Import settings"
+            description="Apply to both upload and server drop. DND imports use the same staging pipeline; only the commit target differs."
           />
-          <div className="inline-flex rounded-lg border border-line-strong bg-surface-subtle p-1">
-            {(["BASE", "DND"] as const).map((kind) => (
-              <button
-                key={kind}
-                onClick={() => setUploadKind(kind)}
-                className={cn(
-                  "rounded-md px-4 py-1.5 text-[13px] font-medium transition-all",
-                  uploadKind === kind ? "bg-white text-brand-800 shadow-soft" : "text-ink-muted hover:text-ink"
-                )}
-              >
-                {kind === "BASE" ? "Base" : "DND"}
-              </button>
-            ))}
-          </div>
-          <div className="mt-4">
+          <div className="space-y-4">
+            <div>
+              <p className="mb-1.5 text-[13px] font-medium text-ink-muted" id="import-kind-label">
+                Import kind
+              </p>
+              <Segmented
+                aria-label="Import kind"
+                value={uploadKind}
+                onChange={setUploadKind}
+                options={[
+                  { value: "BASE", label: "Base" },
+                  { value: "DND", label: "DND" },
+                ]}
+              />
+            </div>
             <Select label="Column mapping" value={profileId} onChange={(e) => setProfileId(e.target.value)}>
               <option value="">Auto-detect from header (MSISDN, TERRITORY, …)</option>
-              {profiles.map((p) => <option key={p.id} value={p.id}>Profile: {p.name} (msisdn = {p.by_header.msisdn ?? `col ${p.by_position.msisdn}`})</option>)}
+              {(profiles.data ?? []).map((p) => (
+                <option key={p.id} value={p.id}>
+                  Profile: {p.name} (msisdn = {p.by_header.msisdn ?? `col ${p.by_position.msisdn}`})
+                </option>
+              ))}
             </Select>
+            {can("import:approve") && (
+              <details className="group rounded-xl border border-line bg-surface-subtle/60 p-4">
+                <summary className="focus-ring cursor-pointer list-none rounded text-[13px] font-medium text-ink">
+                  <span className="mr-1 inline-block transition-transform group-open:rotate-90" aria-hidden="true">
+                    ›
+                  </span>
+                  New import profile (recurring file format)
+                </summary>
+                <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <Input size="sm" label="Name" value={pf.name} onChange={(e) => setPf({ ...pf, name: e.target.value })} />
+                  <Input size="sm" label="Delimiter" value={pf.delimiter} maxLength={1} onChange={(e) => setPf({ ...pf, delimiter: e.target.value })} />
+                  <Input size="sm" label="MSISDN column header" value={pf.msisdn} onChange={(e) => setPf({ ...pf, msisdn: e.target.value })} />
+                  <Input
+                    size="sm"
+                    label="Zone/territory column (optional)"
+                    value={pf.territory}
+                    onChange={(e) => setPf({ ...pf, territory: e.target.value })}
+                  />
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="mt-3"
+                  icon={<Save />}
+                  loading={savingProfile}
+                  onClick={onSaveProfile}
+                  disabled={!pf.name || !pf.msisdn}
+                >
+                  Save profile
+                </Button>
+              </details>
+            )}
           </div>
-          {can("import:approve") && (
-            <div className="mt-4 border-t border-line pt-4">
-              <p className="mb-2 text-[12.5px] font-medium text-ink-muted">New import profile (recurring file format)</p>
-              <div className="grid grid-cols-2 gap-2">
-                <Input label="Name" value={pf.name} onChange={(e) => setPf({ ...pf, name: e.target.value })} />
-                <Input label="Delimiter" value={pf.delimiter} maxLength={1} onChange={(e) => setPf({ ...pf, delimiter: e.target.value })} />
-                <Input label="MSISDN column header" value={pf.msisdn} onChange={(e) => setPf({ ...pf, msisdn: e.target.value })} />
-                <Input label="Zone/territory column (optional)" value={pf.territory} onChange={(e) => setPf({ ...pf, territory: e.target.value })} />
-              </div>
-              <Button size="sm" variant="outline" className="mt-2" onClick={onSaveProfile} disabled={!pf.name || !pf.msisdn}>Save profile</Button>
-            </div>
-          )}
         </Card>
 
-        <Card>
-          <CardHeader title="Upload a file" description="CSV or TXT, streamed directly — no size surprises." />
+        <Card className="lg:col-span-2">
+          <CardHeader title="Upload a file" description="CSV or TXT, streamed directly to staging." />
           {can("import:create") ? (
             <label
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragging(true);
+              }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragging(false);
+                const f = e.dataTransfer.files?.[0];
+                if (f && !uploading) void upload(f);
+              }}
               className={cn(
-                "flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed px-6 py-8 text-center transition-colors",
+                "relative flex cursor-pointer flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed px-6 py-10 text-center transition-colors",
+                "focus-within:border-focus focus-within:ring-[3px] focus-within:ring-focus/20",
                 uploading
-                  ? "border-line bg-surface-sunken"
-                  : "border-line-strong hover:border-brand-300 hover:bg-brand-50/50"
+                  ? "cursor-wait border-line bg-surface-sunken"
+                  : dragging
+                    ? "border-accent bg-accent-soft"
+                    : "border-line-strong hover:border-accent/50 hover:bg-surface-subtle"
               )}
             >
-              <UploadCloud className={cn("h-7 w-7", uploading ? "text-ink-faint" : "text-brand-500")} />
-              <span className="text-[13.5px] font-medium text-ink">
-                {uploading ? "Uploading..." : "Click to choose a file"}
+              <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-accent-soft text-accent-ink">
+                <UploadCloud className="h-5 w-5" aria-hidden="true" />
               </span>
-              <span className="text-[12px] text-ink-faint">.csv or .txt</span>
+              <span className="text-[14px] font-medium text-ink">{uploading ? "Uploading…" : "Choose a file or drop it here"}</span>
+              <span className="text-[12px] text-ink-faint">
+                .csv or .txt · imported as {uploadKind === "BASE" ? "a base" : "a DND list"}
+              </span>
               <input
                 type="file"
                 accept=".csv,.txt"
-                onChange={onUpload}
                 disabled={uploading}
-                className="hidden"
+                aria-label="Choose an import file"
+                className="sr-only"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = "";
+                  if (f) void upload(f);
+                }}
               />
             </label>
           ) : (
-            <EmptyState icon={<UploadCloud />} title="Restricted" description="Your role cannot create imports." />
+            <EmptyState compact icon={<UploadCloud />} title="Restricted" description="Your role cannot create imports." />
           )}
         </Card>
       </div>
 
-      <Card className="mt-5">
-        <CardHeader
-          title="Server drop path"
-          description="Files placed in the controlled incoming directory — nothing processes automatically."
-          action={
-            can("import:create") ? (
-              <Button variant="outline" size="sm" icon={<FolderSearch />} onClick={onScanDropPath}>
-                Scan Incoming Files
-              </Button>
-            ) : undefined
-          }
-        />
-        {dropFiles && dropFiles.length === 0 && (
-          <EmptyState icon={<FolderSearch />} title="No files found in the drop directory" />
-        )}
-        {dropFiles && dropFiles.length > 0 && (
-          <Table>
-            <THead>
-              <TR>
-                <TH>File</TH>
-                <TH>Size</TH>
-                <TH>Modified</TH>
-                <TH />
-              </TR>
-            </THead>
-            <TBody>
-              {dropFiles.map((f) => (
-                <TR key={f.filename}>
-                  <TD className="font-medium">{f.filename}</TD>
-                  <TD className="text-ink-muted">{(f.size_bytes / (1024 * 1024)).toFixed(1)} MB</TD>
-                  <TD className="text-ink-muted">{new Date(f.modified_at).toLocaleString()}</TD>
-                  <TD>
-                    {can("import:create") && (
-                      <Button size="sm" variant="outline" onClick={() => onCreateFromDrop(f.filename)}>
-                        Create Import
-                      </Button>
-                    )}
-                  </TD>
-                </TR>
-              ))}
-            </TBody>
-          </Table>
+      <Card className="mt-6" padded={false}>
+        <div className="p-5 pb-0 sm:p-6 sm:pb-0">
+          <CardHeader
+            title="Server drop path"
+            description="Files placed in the controlled incoming directory. Nothing is processed automatically."
+            action={
+              can("import:create") ? (
+                <Button variant="outline" size="sm" icon={<FolderSearch />} loading={scanning} onClick={onScanDropPath}>
+                  Scan incoming files
+                </Button>
+              ) : undefined
+            }
+          />
+        </div>
+        {dropFiles == null ? (
+          <p className="px-6 pb-6 text-[13px] text-ink-muted">Scan to list files waiting in the drop directory.</p>
+        ) : dropFiles.length === 0 ? (
+          <EmptyState compact icon={<FolderSearch />} title="No files found in the drop directory" />
+        ) : (
+          <ul className="divide-y divide-line border-t border-line">
+            {dropFiles.map((f) => (
+              <li key={f.filename} className="flex flex-wrap items-center gap-3 px-6 py-3">
+                <FileText className="h-4 w-4 text-ink-faint" aria-hidden="true" />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-[13.5px] font-medium text-ink">{f.filename}</span>
+                  <span className="block text-[12px] text-ink-faint" data-tabular>
+                    {(f.size_bytes / (1024 * 1024)).toFixed(1)} MB · {f.detected_format} · modified {fmtDateTime(f.modified_at)}
+                  </span>
+                </span>
+                {can("import:create") && (
+                  <Button size="sm" variant="outline" loading={creatingFrom === f.filename} onClick={() => onCreateFromDrop(f.filename)}>
+                    Create import
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
         )}
       </Card>
 
-      <Card className="mt-5" padded={false}>
-        <div className="p-6 pb-0">
+      <Card className="mt-6" padded={false}>
+        <div className="p-5 pb-0 sm:p-6 sm:pb-0">
           <CardHeader title="Import history" />
         </div>
-        {!imports ? (
-          <div className="px-6 pb-6 text-[13.5px] text-ink-muted">Loading...</div>
-        ) : imports.length === 0 ? (
-          <EmptyState icon={<FileText />} title="No imports yet" />
+        {imports.error && !imports.data ? (
+          <ErrorState error={imports.error} onRetry={imports.reload} />
         ) : (
-          <Table>
-            <THead>
-              <TR>
-                <TH>File</TH>
-                <TH>Kind</TH>
-                <TH>Source</TH>
-                <TH>Status</TH>
-                <TH>Rows (valid/invalid/dup)</TH>
-                <TH>Created</TH>
-                <TH />
-              </TR>
-            </THead>
-            <TBody>
-              {imports.map((i) => (
-                <TR key={i.id} className={selectedId === i.id ? "bg-brand-50/60" : undefined}>
-                  <TD className="font-medium">{i.original_filename ?? "—"}</TD>
-                  <TD>
-                    <Badge tone="neutral">{i.import_kind}</Badge>
-                  </TD>
-                  <TD className="text-ink-muted">{i.source_type}</TD>
-                  <TD>
-                    <Badge>{i.status}</Badge>
-                  </TD>
-                  <TD className="text-ink-muted">
-                    {i.valid_rows ?? "—"} / {i.invalid_rows ?? "—"} / {i.duplicate_rows ?? "—"}
-                  </TD>
-                  <TD className="text-ink-muted">{new Date(i.created_at).toLocaleString()}</TD>
-                  <TD>
-                    <Button size="sm" variant="ghost" onClick={() => setSelectedId(i.id)}>
-                      View
-                    </Button>
-                  </TD>
-                </TR>
-              ))}
-            </TBody>
-          </Table>
+          <DataTable
+            id="imports"
+            data={imports.data}
+            loading={imports.loading}
+            columns={columns}
+            rowKey={(i) => i.id}
+            searchPlaceholder="Search imports…"
+            initialSort={{ id: "created", desc: true }}
+            filters={[
+              {
+                id: "kind",
+                label: "Kind",
+                options: [
+                  { value: "BASE", label: "Base" },
+                  { value: "DND", label: "DND" },
+                ],
+              },
+              { id: "status", label: "Status", options: statusOptions },
+            ]}
+            rowClassName={(i) => (selectedId === i.id ? "bg-accent-soft/40" : undefined)}
+            onRowClick={(i) => setSelectedId(i.id)}
+            empty={<EmptyState icon={<FileText />} title="No imports yet" description="Upload a file or scan the drop path to start." />}
+          />
         )}
       </Card>
 
-      {selectedId != null && preview && (
-        <Card className="mt-5 animate-slide-up">
-          <CardHeader
-            title={`Import #${selectedId}`}
-            action={<Badge>{preview.status}</Badge>}
-          />
-
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-            {STAT_LABELS.map(({ key, label, tone }) => (
-              <div key={key} className="rounded-lg border border-line bg-surface-subtle px-3.5 py-3">
-                <p className={cn("text-[19px] font-semibold leading-none", tone)}>
-                  {(preview[key] as number | null)?.toLocaleString() ?? "—"}
-                </p>
-                <p className="mt-1.5 text-[11.5px] text-ink-faint">{label}</p>
-              </div>
-            ))}
-          </div>
-
-          {preview.zone_distribution && (
-            <div className="mt-6">
-              <p className="mb-2.5 text-[12.5px] font-semibold uppercase tracking-wide text-ink-faint">
-                Zone distribution
-              </p>
-              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                {Object.entries(preview.zone_distribution).map(([zone, n]) => (
-                  <div
-                    key={zone}
-                    className="flex items-center justify-between rounded-lg border border-line px-3.5 py-2.5"
-                  >
-                    <span className="text-[13px] text-ink-muted">{zone}</span>
-                    <span className="text-[13px] font-semibold text-ink">{n.toLocaleString()}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {preview.sample_rows && (
-            <div className="mt-6 grid grid-cols-1 gap-5 lg:grid-cols-2">
-              <div>
-                <p className="mb-2.5 flex items-center gap-1.5 text-[12.5px] font-semibold uppercase tracking-wide text-ink-faint">
-                  <CheckCircle2 className="h-3.5 w-3.5 text-lime-600" /> Sample valid rows
-                </p>
-                <div className="scrollbar-thin max-h-56 overflow-y-auto rounded-lg border border-line bg-surface-subtle p-3 font-mono text-[11.5px] leading-relaxed text-ink-muted">
-                  {preview.sample_rows.valid.slice(0, 10).map((r, idx) => (
-                    <div key={idx} className="truncate">
-                      {JSON.stringify(r)}
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {preview.sample_rows.rejected.length > 0 && (
-                <div>
-                  <p className="mb-2.5 flex items-center gap-1.5 text-[12.5px] font-semibold uppercase tracking-wide text-ink-faint">
-                    <AlertTriangle className="h-3.5 w-3.5 text-amber-500" /> Sample rejected rows
-                  </p>
-                  <div className="scrollbar-thin max-h-56 overflow-y-auto rounded-lg border border-line bg-surface-subtle p-3 text-[12px] leading-relaxed text-ink-muted">
-                    {preview.sample_rows.rejected.slice(0, 10).map((r) => (
-                      <div key={r.row_number} className="truncate">
-                        row {r.row_number}: <span className="text-ink">{r.validation_status}</span>{" "}
-                        ({r.rejection_reason})
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {can("import:create") && RETRIABLE_STATUSES.includes(preview.status) && (
-            <div className="mt-6 rounded-lg border border-amber-200 bg-amber-50 p-4">
-              <p className="text-[13px] text-amber-900">
-                {preview.status === "VALIDATING"
-                  ? "Still staging — if this seems stuck (e.g. the worker was interrupted), retry re-streams the file from scratch; any partial data is discarded first."
-                  : "Staging hasn't started or didn't complete."}
-              </p>
-              <Button size="sm" variant="outline" icon={<RefreshCcw />} className="mt-3" onClick={onRetryStaging}>
-                Retry Staging
-              </Button>
-            </div>
-          )}
-
-          {can("import:approve") && preview.status === "PREVIEW_READY" && preview.import_kind === "DND" && (
-            <div className="mt-6 border-t border-line pt-6">
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-                <div className="flex-1">
-                  <Input
-                    label="Approve into DND list (name)"
-                    value={dndListName}
-                    onChange={(e) => setDndListName(e.target.value)}
-                    placeholder="e.g. National DND"
-                  />
-                </div>
-                <div className="flex gap-2">
-                  <Button onClick={onApprove}>Approve &amp; Commit</Button>
-                  <Button variant="danger" onClick={onReject}>
-                    Reject
-                  </Button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {can("import:approve") && preview.status === "PREVIEW_READY" && preview.import_kind === "BASE" && (
-            <div className="mt-6 border-t border-line pt-6">
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-                <div className="flex-1">
-                  <Select label="Target base" value={targetBaseId} onChange={(e) => setTargetBaseId(e.target.value)}>
-                    <option value="">New base…</option>
-                    {basesList.map((b) => <option key={b.id} value={b.id}>Update existing: {b.name}</option>)}
-                  </Select>
-                </div>
-                {!targetBaseId && (
-                  <div className="flex-1">
-                    <Input
-                      label="New base name"
-                      value={newBaseName}
-                      onChange={(e) => setNewBaseName(e.target.value)}
-                      placeholder="e.g. National Base 2026-08"
-                    />
-                  </div>
-                )}
-                <div className="flex gap-2">
-                  <Button onClick={onApprove}>Approve &amp; Commit</Button>
-                  <Button variant="danger" onClick={onReject}>
-                    Reject
-                  </Button>
-                </div>
-              </div>
-            </div>
-          )}
-          {can("import:approve") && ["APPROVED", "COMMITTING"].includes(preview.status) && (
-            <div className="mt-6 border-t border-line pt-6">
-              <p className="mb-2 text-[12.5px] text-ink-muted">
-                Commit is in progress or was interrupted. If it does not finish, retry the commit into the same target
-               .
-              </p>
-              {preview.import_kind === "BASE" && (
-                <Select label="Target base" value={targetBaseId} onChange={(e) => setTargetBaseId(e.target.value)}>
-                  <option value="">Select the base it was approved into…</option>
-                  {basesList.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
-                </Select>
-              )}
-              <Button size="sm" variant="outline" className="mt-2" onClick={onRetryCommit}>Retry commit</Button>
-            </div>
-          )}
-        </Card>
-      )}
+      <ImportDetail
+        importId={selectedId}
+        bases={bases.data ?? []}
+        onClose={() => setSelectedId(null)}
+        onChanged={imports.reload}
+      />
     </>
   );
 }

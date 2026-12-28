@@ -1,11 +1,27 @@
 "use client";
 
-import { Fragment, useEffect, useState } from "react";
-import { ChevronDown, ChevronRight, Database, Filter, ShieldOff, UserX, Users } from "lucide-react";
-import { api, ApiError } from "@/services/api";
+import { useState } from "react";
+import { ChevronDown, ChevronRight, Database, Filter, Gauge, RefreshCw, ShieldOff, UserX, Users } from "lucide-react";
+import { api } from "@/services/api";
 import type { CampaignBaseSummary, EligibilityPreview } from "@/types";
 import { PageHeader } from "@/components/PageHeader";
-import { Alert, Badge, Button, Card, CardHeader, EmptyState, Input, Table, TBody, TD, TH, THead, TR } from "@/components/ui";
+import { BarList } from "@/components/charts/BarList";
+import {
+  Badge,
+  Button,
+  Card,
+  CardHeader,
+  DataTable,
+  EmptyState,
+  ErrorState,
+  Input,
+  SkeletonRows,
+  SkeletonTiles,
+  StatTile,
+  type Column,
+} from "@/components/ui";
+import { useResource } from "@/lib/hooks";
+import { fmtDateTime, fmtNumber } from "@/lib/format";
 
 interface BaseVersionItem {
   id: number;
@@ -15,211 +31,204 @@ interface BaseVersionItem {
   committed_at: string | null;
 }
 
-const STAT_CARDS: {
-  key: keyof EligibilityPreview;
-  label: string;
-  icon: React.ElementType;
-  tone: string;
-}[] = [
-  { key: "total_candidates", label: "Total candidates", icon: Users, tone: "text-ink" },
-  { key: "dnd_excluded", label: "DND excluded", icon: ShieldOff, tone: "text-amber-600" },
-  { key: "subscriber_excluded", label: "Subscriber excluded", icon: UserX, tone: "text-amber-600" },
-  { key: "cooldown_excluded", label: "Cooldown excluded", icon: Filter, tone: "text-amber-600" },
-  { key: "final_eligible", label: "Final eligible", icon: Users, tone: "text-lime-700" },
-];
+function VersionsPanel({ baseId, onPreview, activeVersionId }: { baseId: number; onPreview: (id: number) => void; activeVersionId: number | null }) {
+  const versions = useResource(() => api.baseVersions(baseId) as Promise<BaseVersionItem[]>, [baseId]);
+  if (versions.error) return <ErrorState compact error={versions.error} onRetry={versions.reload} />;
+  if (!versions.data) return <SkeletonRows rows={2} className="p-0" />;
+  if (versions.data.length === 0) return <p className="text-[13px] text-ink-muted">No committed versions yet.</p>;
+  return (
+    <div className="overflow-hidden rounded-xl border border-line bg-surface">
+      <table className="w-full text-left text-[13px]" data-tabular>
+        <caption className="sr-only">Committed versions</caption>
+        <thead className="border-b border-line bg-surface-subtle">
+          <tr>
+            {["Version", "Members", "Committed", ""].map((h, i) => (
+              <th key={i} scope="col" className="px-4 py-2 text-[11px] font-semibold uppercase tracking-wide text-ink-faint">
+                {h}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-line">
+          {versions.data.map((v) => (
+            <tr key={v.id} className={activeVersionId === v.id ? "bg-accent-soft/50" : undefined}>
+              <td className="px-4 py-2.5">
+                <span className="font-medium text-ink">#{v.id}</span>
+                {v.is_current && (
+                  <Badge tone="brand" className="ml-2">
+                    Current
+                  </Badge>
+                )}
+              </td>
+              <td className="px-4 py-2.5 font-medium">{fmtNumber(v.member_count)}</td>
+              <td className="px-4 py-2.5 text-ink-muted">{fmtDateTime(v.committed_at)}</td>
+              <td className="px-4 py-2.5 text-right">
+                <Button size="sm" variant="outline" icon={<Gauge />} onClick={() => onPreview(v.id)}>
+                  Preview eligibility
+                </Button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
 
 export default function BasesPage() {
-  const [bases, setBases] = useState<CampaignBaseSummary[] | null>(null);
-  const [versionsByBase, setVersionsByBase] = useState<Record<number, BaseVersionItem[]>>({});
+  const bases = useResource(() => api.bases() as Promise<CampaignBaseSummary[]>, []);
   const [expanded, setExpanded] = useState<number | null>(null);
   const [previewVersionId, setPreviewVersionId] = useState<number | null>(null);
   const [excludedProducts, setExcludedProducts] = useState("AFYACALL_SUBSCRIBER");
   const [preview, setPreview] = useState<EligibilityPreview | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<unknown>(null);
+  const [loadingPreview, setLoadingPreview] = useState(false);
 
-  useEffect(() => {
-    api.bases().then((data) => setBases(data as CampaignBaseSummary[])).catch(() => setBases([]));
-  }, []);
-
-  async function onExpand(baseId: number) {
-    setExpanded(expanded === baseId ? null : baseId);
-    if (!versionsByBase[baseId]) {
-      const versions = await api.baseVersions(baseId);
-      setVersionsByBase((prev) => ({ ...prev, [baseId]: versions as BaseVersionItem[] }));
-    }
-  }
-
-  async function onPreviewEligibility(versionId: number) {
+  async function runPreview(versionId: number) {
     setPreviewVersionId(versionId);
     setPreview(null);
-    setMessage(null);
+    setPreviewError(null);
+    setLoadingPreview(true);
     try {
-      const codes = excludedProducts
-        .split(",")
-        .map((c) => c.trim())
-        .filter(Boolean);
-      const result = await api.previewEligibility(versionId, codes);
-      setPreview(result);
+      const codes = excludedProducts.split(",").map((c) => c.trim()).filter(Boolean);
+      setPreview(await api.previewEligibility(versionId, codes));
     } catch (err) {
-      setMessage(err instanceof ApiError ? err.message : "Eligibility preview failed");
+      setPreviewError(err);
+    } finally {
+      setLoadingPreview(false);
     }
   }
+
+  const columns: Column<CampaignBaseSummary>[] = [
+    {
+      id: "name",
+      header: "Name",
+      accessor: (b) => b.name,
+      cell: (b) => <span className="font-medium text-ink">{b.name}</span>,
+      hideable: false,
+    },
+    { id: "description", header: "Description", accessor: (b) => b.description ?? "", cell: (b) => <span className="text-ink-muted">{b.description ?? "—"}</span> },
+    {
+      id: "status",
+      header: "Status",
+      accessor: (b) => (b.is_active ? "Active" : "Inactive"),
+      cell: (b) => (
+        <Badge tone={b.is_active ? "success" : "neutral"} dot>
+          {b.is_active ? "Active" : "Inactive"}
+        </Badge>
+      ),
+    },
+    {
+      id: "actions",
+      header: <span className="sr-only">Actions</span>,
+      menuLabel: "Actions",
+      hideable: false,
+      align: "right",
+      cell: (b) => (
+        <Button
+          variant="ghost"
+          size="sm"
+          aria-expanded={expanded === b.id}
+          icon={expanded === b.id ? <ChevronDown /> : <ChevronRight />}
+          onClick={() => setExpanded(expanded === b.id ? null : b.id)}
+        >
+          Versions
+        </Button>
+      ),
+    },
+  ];
+
+  const stats: { key: keyof EligibilityPreview; label: string; icon: React.ReactNode; tone?: "warning" | "success" }[] = [
+    { key: "total_candidates", label: "Total candidates", icon: <Users /> },
+    { key: "dnd_excluded", label: "DND excluded", icon: <ShieldOff />, tone: "warning" },
+    { key: "subscriber_excluded", label: "Subscriber excluded", icon: <UserX />, tone: "warning" },
+    { key: "cooldown_excluded", label: "Cooldown excluded", icon: <Filter />, tone: "warning" },
+    { key: "frequency_excluded", label: "Frequency-cap excluded", icon: <Filter />, tone: "warning" },
+    { key: "final_eligible", label: "Final eligible", icon: <Users />, tone: "success" },
+  ];
 
   return (
     <>
       <PageHeader
         title="Bases"
-        description="Logical customer base populations and their committed versions. Expand a base to drill into versions and run an eligibility (audience) preview."
+        description="Customer base populations and their committed versions. Expand a base to see its versions and run a live eligibility (audience) preview."
       />
 
       <Card padded={false}>
-        {!bases ? (
-          <div className="p-6 text-[13.5px] text-ink-muted">Loading...</div>
-        ) : bases.length === 0 ? (
-          <EmptyState
-            icon={<Database />}
-            title="No bases yet"
-            description="Bases are created by approving a BASE-kind import from Data Imports."
-          />
+        {bases.error && !bases.data ? (
+          <ErrorState error={bases.error} onRetry={bases.reload} />
         ) : (
-          <Table>
-            <THead>
-              <TR>
-                <TH>Name</TH>
-                <TH>Description</TH>
-                <TH>Status</TH>
-                <TH />
-              </TR>
-            </THead>
-            <TBody>
-              {bases.map((b) => (
-                <Fragment key={b.id}>
-                  <TR>
-                    <TD className="font-medium">{b.name}</TD>
-                    <TD className="text-ink-muted">{b.description ?? "—"}</TD>
-                    <TD>
-                      <Badge tone={b.is_active ? "success" : "neutral"}>
-                        {b.is_active ? "Active" : "Inactive"}
-                      </Badge>
-                    </TD>
-                    <TD>
-                      <Button variant="ghost" size="sm" onClick={() => onExpand(b.id)}>
-                        {expanded === b.id ? (
-                          <ChevronDown className="h-4 w-4" />
-                        ) : (
-                          <ChevronRight className="h-4 w-4" />
-                        )}
-                        Versions
-                      </Button>
-                    </TD>
-                  </TR>
-                  {expanded === b.id && (
-                    <TR className="hover:bg-transparent">
-                      <TD colSpan={4} className="bg-surface-subtle p-0">
-                        {!versionsByBase[b.id] ? (
-                          <div className="p-4 text-[13px] text-ink-muted">Loading versions...</div>
-                        ) : (
-                          <div className="p-4">
-                            <Table>
-                              <THead>
-                                <TR>
-                                  <TH>Version</TH>
-                                  <TH>Members</TH>
-                                  <TH>Current</TH>
-                                  <TH>Committed</TH>
-                                  <TH />
-                                </TR>
-                              </THead>
-                              <TBody>
-                                {versionsByBase[b.id].map((v) => (
-                                  <TR key={v.id}>
-                                    <TD>#{v.id}</TD>
-                                    <TD className="font-medium">
-                                      {v.member_count?.toLocaleString() ?? "—"}
-                                    </TD>
-                                    <TD>
-                                      {v.is_current ? <Badge tone="brand">Current</Badge> : "—"}
-                                    </TD>
-                                    <TD className="text-ink-muted">
-                                      {v.committed_at ? new Date(v.committed_at).toLocaleString() : "—"}
-                                    </TD>
-                                    <TD>
-                                      <Button size="sm" variant="outline" onClick={() => onPreviewEligibility(v.id)}>
-                                        Preview Eligibility
-                                      </Button>
-                                    </TD>
-                                  </TR>
-                                ))}
-                              </TBody>
-                            </Table>
-                          </div>
-                        )}
-                      </TD>
-                    </TR>
-                  )}
-                </Fragment>
-              ))}
-            </TBody>
-          </Table>
+          <DataTable
+            id="bases"
+            data={bases.data}
+            loading={bases.loading}
+            columns={columns}
+            rowKey={(b) => b.id}
+            searchPlaceholder="Search bases…"
+            initialSort={{ id: "name", desc: false }}
+            rowClassName={(b) => (expanded === b.id ? "bg-accent-soft/40" : undefined)}
+            renderExpanded={(b) =>
+              expanded === b.id ? <VersionsPanel baseId={b.id} onPreview={runPreview} activeVersionId={previewVersionId} /> : null
+            }
+            empty={
+              <EmptyState
+                icon={<Database />}
+                title="No bases yet"
+                description="Bases are created by approving a BASE-kind import from Data Imports."
+              />
+            }
+          />
         )}
       </Card>
 
       {previewVersionId != null && (
-        <Card className="mt-5 animate-slide-up">
+        <Card className="mt-6 animate-slide-up">
           <CardHeader
+            icon={<Gauge />}
             title={`Eligibility preview — base version #${previewVersionId}`}
-            description="Set-based DND / subscriber / cooldown anti-join, computed live."
+            description="Set-based DND, subscriber, cooldown and frequency anti-join, computed live on the server."
           />
-
           <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-            <div className="flex-1">
-              <Input
-                label="Excluded product codes (comma-separated)"
-                value={excludedProducts}
-                onChange={(e) => setExcludedProducts(e.target.value)}
-              />
-            </div>
-            <Button variant="outline" onClick={() => onPreviewEligibility(previewVersionId)}>
+            <Input
+              wrapperClassName="flex-1"
+              label="Excluded product codes (comma-separated)"
+              value={excludedProducts}
+              onChange={(e) => setExcludedProducts(e.target.value)}
+            />
+            <Button variant="outline" icon={<RefreshCw />} loading={loadingPreview} onClick={() => runPreview(previewVersionId)}>
               Refresh
             </Button>
           </div>
 
-          {message && (
-            <Alert tone="error" className="mt-4">
-              {message}
-            </Alert>
+          {previewError != null && (
+            <ErrorState compact error={previewError} title="Eligibility preview failed" onRetry={() => runPreview(previewVersionId)} />
           )}
+          {loadingPreview && !preview && <SkeletonTiles count={5} className="mt-6 lg:grid-cols-5" />}
 
           {preview && (
             <>
-              <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-5">
-                {STAT_CARDS.map(({ key, label, icon: Icon, tone }) => (
-                  <div key={key} className="rounded-lg border border-line bg-surface-subtle px-3.5 py-3">
-                    <Icon className={`mb-2 h-4 w-4 ${tone}`} />
-                    <p className={`text-[19px] font-semibold leading-none ${tone}`}>
-                      {(preview[key] as number).toLocaleString()}
-                    </p>
-                    <p className="mt-1.5 text-[11.5px] leading-tight text-ink-faint">{label}</p>
-                  </div>
-                ))}
+              <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
+                {stats
+                  .filter((s) => preview[s.key] !== undefined && preview[s.key] !== null)
+                  .map((s) => (
+                    <StatTile
+                      key={s.key}
+                      label={s.label}
+                      icon={s.icon}
+                      tone={s.tone}
+                      value={fmtNumber(preview[s.key] as number)}
+                    />
+                  ))}
               </div>
-
               {Object.keys(preview.zone_breakdown).length > 0 && (
-                <div className="mt-6">
-                  <p className="mb-2.5 text-[12.5px] font-semibold uppercase tracking-wide text-ink-faint">
-                    Zone breakdown (eligible only)
-                  </p>
-                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                    {Object.entries(preview.zone_breakdown).map(([zone, n]) => (
-                      <div
-                        key={zone}
-                        className="flex items-center justify-between rounded-lg border border-line px-3.5 py-2.5"
-                      >
-                        <span className="text-[13px] text-ink-muted">{zone}</span>
-                        <span className="text-[13px] font-semibold text-ink">{n.toLocaleString()}</span>
-                      </div>
-                    ))}
-                  </div>
+                <div className="mt-7">
+                  <p className="eyebrow mb-3">Zone breakdown (eligible only)</p>
+                  <BarList
+                    ariaLabel="Eligible customers by zone"
+                    items={Object.entries(preview.zone_breakdown)
+                      .sort((a, b) => b[1] - a[1])
+                      .map(([zone, n]) => ({ key: zone, label: zone, value: n }))}
+                  />
                 </div>
               )}
             </>

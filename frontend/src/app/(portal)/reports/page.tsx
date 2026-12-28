@@ -1,34 +1,21 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { BarChart3, Gauge, RefreshCw, TrendingUp } from "lucide-react";
-import { api, ApiError } from "@/services/api";
-import type { AnalyticsRollup, CampaignAnalyticsSummary, CampaignRun, CampaignSummary, ConversionResult } from "@/types";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { ArrowRight, BarChart3, BrainCircuit, Gauge, MessagesSquare, RefreshCw, Stethoscope, TrendingUp } from "lucide-react";
+import { api } from "@/services/api";
+import type { AnalyticsRollup, CampaignRun, ConversionResult } from "@/types";
 import { PageHeader } from "@/components/PageHeader";
-import { Alert, Badge, Button, Card, CardHeader, EmptyState, Input, Select } from "@/components/ui";
+import { Badge, Button, Card, CardHeader, EmptyState, ErrorState, Input, Select, SkeletonTiles, StatTile, useToast } from "@/components/ui";
 import { BarRow, StackedBarChart } from "@/components/charts/StackedBarChart";
 import { SINGLE_SERIES_HUE, statusColor } from "@/components/charts/palette";
-import { cn } from "@/lib/cn";
 import { CampaignsReportCard } from "@/features/reports/CampaignsReportCard";
-
-function Stat({ label, value, tone }: { label: string; value: string; tone?: string }) {
-  return (
-    <div className="rounded-lg border border-line bg-surface-subtle px-3.5 py-3">
-      <p className={cn("text-[19px] font-semibold leading-none", tone ?? "text-ink")}>{value}</p>
-      <p className="mt-1.5 text-[11.5px] leading-tight text-ink-faint">{label}</p>
-    </div>
-  );
-}
-
-function pct(n: number | null | undefined): string {
-  return n == null ? "—" : `${(n * 100).toFixed(1)}%`;
-}
+import { errorMessage, useResource } from "@/lib/hooks";
+import { fmtDate, fmtDateTime, fmtDuration, fmtNumber, fmtPct } from "@/lib/format";
 
 function breakdownToRows(breakdown: Record<string, Record<string, number>>): { rows: BarRow[]; statuses: string[] } {
   const statusSet = new Set<string>();
-  for (const statuses of Object.values(breakdown)) {
-    for (const s of Object.keys(statuses)) statusSet.add(s);
-  }
+  for (const statuses of Object.values(breakdown)) for (const s of Object.keys(statuses)) statusSet.add(s);
   const statuses = Array.from(statusSet);
   const rows: BarRow[] = Object.entries(breakdown).map(([category, statusCounts]) => ({
     category,
@@ -37,88 +24,91 @@ function breakdownToRows(breakdown: Record<string, Record<string, number>>): { r
   return { rows, statuses };
 }
 
-export default function ReportsPage() {
-  const [campaigns, setCampaigns] = useState<CampaignSummary[]>([]);
-  const [selectedCampaignId, setSelectedCampaignId] = useState<string>("");
-  const [campaignSummary, setCampaignSummary] = useState<CampaignAnalyticsSummary | null>(null);
+function BreakdownCard({ title, breakdown }: { title: string; breakdown: Record<string, Record<string, number>> | null | undefined }) {
+  if (!breakdown) return null;
+  const { rows, statuses } = breakdownToRows(breakdown);
+  if (rows.length === 0) return null;
+  return (
+    <Card>
+      <CardHeader title={title} />
+      <StackedBarChart rows={rows} legend={statuses.map((s) => ({ key: s, label: s, value: 0, color: statusColor(s) }))} />
+    </Card>
+  );
+}
 
-  const [runs, setRuns] = useState<CampaignRun[]>([]);
-  const [selectedRunId, setSelectedRunId] = useState<string>("");
+export default function ReportsPage() {
+  const toast = useToast();
+  const campaigns = useResource(() => api.campaigns(), []);
+  const allRuns = useResource(() => api.campaignRuns(), []);
+  const [campaignId, setCampaignId] = useState("");
+  const [runId, setRunId] = useState("");
+  const summary = useResource(campaignId ? () => api.campaignAnalyticsSummary(Number(campaignId)) : null, [campaignId]);
+
   const [rollup, setRollup] = useState<AnalyticsRollup | null>(null);
+  const [rollupError, setRollupError] = useState<unknown>(null);
   const [loadingRollup, setLoadingRollup] = useState(false);
-  const [rollupError, setRollupError] = useState<string | null>(null);
 
   const [productCode, setProductCode] = useState("AFYACALL_SUBSCRIBER");
   const [conversion, setConversion] = useState<ConversionResult | null>(null);
-  const [conversionError, setConversionError] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
+
+  const runs: CampaignRun[] = useMemo(
+    () =>
+      (allRuns.data ?? [])
+        .filter((r) => r.campaign_id === Number(campaignId))
+        .sort((a, b) => b.run_date.localeCompare(a.run_date)),
+    [allRuns.data, campaignId]
+  );
 
   useEffect(() => {
-    api.campaigns().then(setCampaigns).catch(() => setCampaigns([]));
-  }, []);
-
-  useEffect(() => {
-    if (!selectedCampaignId) {
-      setCampaignSummary(null);
-      setRuns([]);
-      return;
-    }
-    api.campaignAnalyticsSummary(Number(selectedCampaignId)).then(setCampaignSummary).catch(() => setCampaignSummary(null));
-    api
-      .campaignRuns()
-      .then((all) =>
-        setRuns(
-          all
-            .filter((r) => r.campaign_id === Number(selectedCampaignId))
-            .sort((a, b) => b.run_date.localeCompare(a.run_date))
-        )
-      )
-      .catch(() => setRuns([]));
-    setSelectedRunId("");
+    setRunId("");
     setRollup(null);
     setConversion(null);
-  }, [selectedCampaignId]);
+  }, [campaignId]);
 
-  const loadRollup = useCallback((runId: number, refresh = false) => {
-    setLoadingRollup(true);
-    setRollupError(null);
-    api
-      .runRollup(runId, refresh)
-      .then(setRollup)
-      .catch((err) => setRollupError(err instanceof ApiError ? err.message : "Could not load analytics"))
-      .finally(() => setLoadingRollup(false));
-  }, []);
+  const loadRollup = useCallback(
+    (id: number, refresh = false) => {
+      setLoadingRollup(true);
+      setRollupError(null);
+      api
+        .runRollup(id, refresh)
+        .then((r) => {
+          setRollup(r);
+          if (refresh) toast.success("Analytics recomputed");
+        })
+        .catch((err) => setRollupError(err))
+        .finally(() => setLoadingRollup(false));
+    },
+    [toast]
+  );
 
   useEffect(() => {
-    if (!selectedRunId) {
+    setConversion(null);
+    if (!runId) {
       setRollup(null);
       return;
     }
-    loadRollup(Number(selectedRunId));
-    setConversion(null);
-  }, [selectedRunId, loadRollup]);
+    loadRollup(Number(runId));
+  }, [runId, loadRollup]);
 
   async function onCheckConversion() {
-    if (!selectedRunId) return;
-    setConversionError(null);
+    if (!runId) return;
+    setChecking(true);
     try {
-      const result = await api.runConversion(Number(selectedRunId), productCode.trim());
-      setConversion(result);
+      setConversion(await api.runConversion(Number(runId), productCode.trim()));
     } catch (err) {
-      setConversionError(err instanceof ApiError ? err.message : "Could not compute conversion");
+      toast.error("Could not compute conversion", errorMessage(err));
+    } finally {
+      setChecking(false);
     }
   }
 
   const core = rollup?.core_metrics;
-  const zone = core ? breakdownToRows(core.zone_breakdown) : null;
-  const channel = core ? breakdownToRows(core.channel_breakdown) : null;
-  const byGender = core?.demographic_breakdown ? breakdownToRows(core.demographic_breakdown.by_gender) : null;
-  const byArpu = core?.demographic_breakdown ? breakdownToRows(core.demographic_breakdown.by_arpu_segment) : null;
-
   const daysActiveRows: BarRow[] | null = rollup?.chat_engagement
     ? Object.entries(rollup.chat_engagement.days_active_distribution)
         .sort((a, b) => Number(a[0]) - Number(b[0]))
-        .map(([days, users]) => ({
-          category: `${days} day${days === "1" ? "" : "s"}`,
+        .map(([d, users]) => ({
+          category: `${d} day${d === "1" ? "" : "s"}`,
           segments: [{ key: "users", label: "users", value: users, color: SINGLE_SERIES_HUE }],
         }))
     : null;
@@ -127,231 +117,190 @@ export default function ReportsPage() {
     <>
       <PageHeader
         title="Reports & Analytics"
-        description="Campaign, zone, channel and demographic performance; APU/HGU/engagement primitives; subscription attribution — without sending files to an analyst."
+        description="Campaign, zone, channel and demographic performance, engagement primitives and subscription attribution per run."
       />
+
+      <Link
+        href="/intelligence"
+        className="focus-ring group mb-6 flex items-center gap-4 rounded-2xl border border-line bg-gradient-to-r from-accent-soft via-surface to-surface p-4 shadow-soft transition-colors hover:border-accent/40"
+      >
+        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-accent text-accent-fg">
+          <BrainCircuit className="h-5 w-5" aria-hidden="true" />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block text-[14px] font-semibold text-ink">Campaign Intelligence</span>
+          <span className="block text-[13px] text-ink-muted">
+            Conversion, revenue, message performance and experiments across campaigns live in the Intelligence module.
+          </span>
+        </span>
+        <ArrowRight className="h-4 w-4 shrink-0 text-ink-faint transition-transform group-hover:translate-x-0.5" aria-hidden="true" />
+      </Link>
+
       <CampaignsReportCard />
 
-      <Card className="mb-5">
+      <Card className="mb-6">
+        <CardHeader title="Run analytics" description="Pick a campaign, then one of its runs." />
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <Select label="Campaign" value={selectedCampaignId} onChange={(e) => setSelectedCampaignId(e.target.value)}>
-            <option value="">Select a campaign...</option>
-            {campaigns.map((c) => (
+          <Select label="Campaign" value={campaignId} onChange={(e) => setCampaignId(e.target.value)} disabled={!campaigns.data}>
+            <option value="">{campaigns.data ? "Select a campaign…" : "Loading campaigns…"}</option>
+            {(campaigns.data ?? []).map((c) => (
               <option key={c.id} value={c.id}>
                 {c.name}
               </option>
             ))}
           </Select>
-          <Select
-            label="Run"
-            value={selectedRunId}
-            onChange={(e) => setSelectedRunId(e.target.value)}
-            disabled={!selectedCampaignId || runs.length === 0}
-          >
-            <option value="">{runs.length === 0 ? "No runs yet" : "Select a run..."}</option>
+          <Select label="Run" value={runId} onChange={(e) => setRunId(e.target.value)} disabled={!campaignId || runs.length === 0}>
+            <option value="">{campaignId && runs.length === 0 ? "No runs yet" : "Select a run…"}</option>
             {runs.map((r) => (
               <option key={r.id} value={r.id}>
-                {r.run_date} — {r.status}
+                #{r.id} · {fmtDate(r.run_date)} · {r.status.replace(/_/g, " ")}
               </option>
             ))}
           </Select>
         </div>
+        {campaigns.error && <ErrorState compact error={campaigns.error} onRetry={campaigns.reload} />}
       </Card>
 
-      {!selectedCampaignId ? (
+      {!campaignId ? (
         <Card>
           <EmptyState icon={<BarChart3 />} title="Select a campaign to view its analytics" />
         </Card>
       ) : (
         <>
-          {campaignSummary && (
-            <Card className="mb-5">
+          {summary.error ? (
+            <Card className="mb-6">
+              <ErrorState compact error={summary.error} onRetry={summary.reload} />
+            </Card>
+          ) : summary.data ? (
+            <Card className="mb-6">
               <CardHeader
                 title="Campaign summary"
-                description={`Aggregated across ${campaignSummary.rolled_up_runs} of ${campaignSummary.total_runs} run(s) with computed analytics.`}
+                description={`Aggregated across ${summary.data.rolled_up_runs} of ${summary.data.total_runs} run(s) with computed analytics.`}
               />
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-                <Stat label="Total audience" value={campaignSummary.total_audience.toLocaleString()} />
-                <Stat label="Total sent" value={campaignSummary.total_sent.toLocaleString()} tone="text-lime-700" />
-                <Stat label="Total dead" value={campaignSummary.total_dead.toLocaleString()} tone="text-red-600" />
-                <Stat
-                  label="Failed unconfirmed"
-                  value={campaignSummary.total_failed_unconfirmed.toLocaleString()}
-                  tone="text-amber-600"
-                />
-                <Stat label="Avg success rate" value={pct(campaignSummary.avg_success_rate)} />
-                <Stat label="Avg engagement rate" value={pct(campaignSummary.avg_engagement_rate)} />
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
+                <StatTile size="sm" label="Total audience" value={fmtNumber(summary.data.total_audience)} />
+                <StatTile size="sm" label="Total sent" tone="success" value={fmtNumber(summary.data.total_sent)} />
+                <StatTile size="sm" label="Total dead" tone="danger" value={fmtNumber(summary.data.total_dead)} />
+                <StatTile size="sm" label="Failed unconfirmed" tone="warning" value={fmtNumber(summary.data.total_failed_unconfirmed)} />
+                <StatTile size="sm" label="Avg success rate" value={fmtPct(summary.data.avg_success_rate)} />
+                <StatTile size="sm" label="Avg engagement rate" value={fmtPct(summary.data.avg_engagement_rate)} />
               </div>
             </Card>
+          ) : (
+            <SkeletonTiles count={6} className="mb-6 xl:grid-cols-6" />
           )}
 
-          {selectedRunId && (
-            <>
-              {rollupError && (
-                <Alert tone="error" className="mb-5">
-                  {rollupError}
-                </Alert>
-              )}
-              {loadingRollup && !rollup ? (
-                <Card>
-                  <div className="p-2 text-[13.5px] text-ink-muted">Loading...</div>
-                </Card>
-              ) : (
-                core && (
-                  <>
-                    <Card className="mb-5">
-                      <CardHeader
-                        title={core.campaign_name}
-                        description={`Run ${core.run_date} — computed ${new Date(rollup!.computed_at).toLocaleString()}`}
-                        action={
-                          <div className="flex items-center gap-2">
-                            <Badge>{core.run_status}</Badge>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              icon={<RefreshCw />}
-                              onClick={() => loadRollup(Number(selectedRunId), true)}
-                            >
-                              Refresh
-                            </Button>
-                          </div>
-                        }
-                      />
-                      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-                        <Stat label="Total audience" value={core.total_audience.toLocaleString()} />
-                        <Stat label="Unique customers messaged" value={core.unique_customers_messaged.toLocaleString()} />
-                        <Stat label="Success rate" value={pct(core.success_rate)} tone="text-lime-700" />
-                        <Stat label="Actual TPS" value={core.actual_tps?.toFixed(2) ?? "—"} />
-                        <Stat
-                          label="Duration"
-                          value={core.duration_seconds != null ? `${Math.round(core.duration_seconds)}s` : "—"}
-                        />
-                        <Stat
-                          label="Sent / Dead / Unconfirmed"
-                          value={`${core.status_counts.SENT ?? 0} / ${core.status_counts.DEAD ?? 0} / ${core.status_counts.FAILED_UNCONFIRMED ?? 0}`}
-                        />
-                      </div>
-                    </Card>
-
-                    <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-                      {zone && zone.rows.length > 0 && (
-                        <Card>
-                          <CardHeader title="Zone performance" />
-                          <StackedBarChart
-                            rows={zone.rows}
-                            legend={zone.statuses.map((s) => ({ key: s, label: s, value: 0, color: statusColor(s) }))}
-                          />
-                        </Card>
-                      )}
-                      {channel && channel.rows.length > 0 && (
-                        <Card>
-                          <CardHeader title="Channel performance" />
-                          <StackedBarChart
-                            rows={channel.rows}
-                            legend={channel.statuses.map((s) => ({ key: s, label: s, value: 0, color: statusColor(s) }))}
-                          />
-                        </Card>
-                      )}
-                      {byGender && byGender.rows.length > 0 && (
-                        <Card>
-                          <CardHeader title="Performance by gender" />
-                          <StackedBarChart
-                            rows={byGender.rows}
-                            legend={byGender.statuses.map((s) => ({ key: s, label: s, value: 0, color: statusColor(s) }))}
-                          />
-                        </Card>
-                      )}
-                      {byArpu && byArpu.rows.length > 0 && (
-                        <Card>
-                          <CardHeader title="Performance by ARPU segment" />
-                          <StackedBarChart
-                            rows={byArpu.rows}
-                            legend={byArpu.statuses.map((s) => ({ key: s, label: s, value: 0, color: statusColor(s) }))}
-                          />
-                        </Card>
-                      )}
-                    </div>
-
-                    {rollup!.chat_engagement && (
-                      <Card className="mt-5">
-                        <CardHeader
-                          title="Chatbot engagement"
-                          description="APU (Active Promo Users) / HGU (Highly Engaged Users, >5 SMS) / Engagement Rate = HGU / APU — reusable primitives, not one-off report columns."
-                        />
-                        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-                          <Stat label="APU" value={rollup!.chat_engagement.apu.toLocaleString()} tone="text-brand-700" />
-                          <Stat label="HGU" value={rollup!.chat_engagement.hgu.toLocaleString()} tone="text-brand-700" />
-                          <Stat label="Engagement rate" value={pct(rollup!.chat_engagement.engagement_rate)} />
-                          <Stat
-                            label="Avg messages / user"
-                            value={rollup!.chat_engagement.avg_messages_per_user?.toFixed(1) ?? "—"}
-                          />
-                          <Stat
-                            label="Avg active days / user"
-                            value={rollup!.chat_engagement.avg_active_days_per_user?.toFixed(1) ?? "—"}
-                          />
-                        </div>
-                        {daysActiveRows && daysActiveRows.length > 0 && (
-                          <div className="mt-6">
-                            <p className="mb-3 text-[12.5px] font-semibold uppercase tracking-wide text-ink-faint">
-                              Days active distribution
-                            </p>
-                            <StackedBarChart rows={daysActiveRows} legend={[]} />
-                          </div>
-                        )}
-                      </Card>
-                    )}
-
-                    {rollup!.provider_engagement && (
-                      <Card className="mt-5">
-                        <CardHeader
-                          title="Provider (doctor discovery) engagement"
-                          description="Customers who had a provider surfaced or viewed during the run window — the closest real proxy available to “doctor calls”; no telephony call log exists to attribute to."
-                        />
-                        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                          <Stat label="Audience" value={rollup!.provider_engagement.audience_size.toLocaleString()} />
-                          <Stat label="Engaged" value={rollup!.provider_engagement.engaged_count.toLocaleString()} />
-                          <Stat label="Engagement rate" value={pct(rollup!.provider_engagement.engagement_rate)} />
-                          <Stat label="Total events" value={rollup!.provider_engagement.total_events.toLocaleString()} />
-                        </div>
-                      </Card>
-                    )}
-
-                    <Card className="mt-5">
-                      <CardHeader
-                        title="Subscription conversion"
-                        description="Parameterized by product code (a campaign isn't tied to one promoted product in this schema) - reports correlation among the audience, not proven causation."
-                      />
-                      <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-                        <div className="flex-1">
-                          <Input label="Product code" value={productCode} onChange={(e) => setProductCode(e.target.value)} />
-                        </div>
-                        <Button icon={<TrendingUp />} onClick={onCheckConversion}>
-                          Check Conversion
-                        </Button>
-                      </div>
-                      {conversionError && (
-                        <Alert tone="error" className="mt-4">
-                          {conversionError}
-                        </Alert>
-                      )}
-                      {conversion && (
-                        <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3">
-                          <Stat label="Audience" value={conversion.audience_size.toLocaleString()} />
-                          <Stat label="Subscribed" value={conversion.subscribed_count.toLocaleString()} tone="text-lime-700" />
-                          <Stat label="Conversion rate" value={pct(conversion.conversion_rate)} />
-                        </div>
-                      )}
-                    </Card>
-                  </>
-                )
-              )}
-            </>
-          )}
-
-          {selectedCampaignId && !selectedRunId && (
+          {!runId ? (
             <Card>
               <EmptyState icon={<Gauge />} title="Select a run to see its full analytics" />
             </Card>
+          ) : rollupError != null && !rollup ? (
+            <Card>
+              <ErrorState error={rollupError} title="Could not load run analytics" onRetry={() => loadRollup(Number(runId))} />
+            </Card>
+          ) : loadingRollup && !rollup ? (
+            <SkeletonTiles count={6} className="xl:grid-cols-6" />
+          ) : (
+            core &&
+            rollup && (
+              <>
+                <Card className="mb-6">
+                  <CardHeader
+                    title={core.campaign_name}
+                    description={`Run ${fmtDate(core.run_date)} · computed ${fmtDateTime(rollup.computed_at)}`}
+                    action={
+                      <>
+                        <Badge dot>{core.run_status}</Badge>
+                        <Button size="sm" variant="outline" icon={<RefreshCw />} loading={loadingRollup} onClick={() => loadRollup(Number(runId), true)}>
+                          Recompute
+                        </Button>
+                      </>
+                    }
+                  />
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
+                    <StatTile size="sm" label="Total audience" value={fmtNumber(core.total_audience)} />
+                    <StatTile size="sm" label="Unique customers messaged" value={fmtNumber(core.unique_customers_messaged)} />
+                    <StatTile size="sm" label="Success rate" tone="success" value={fmtPct(core.success_rate)} />
+                    <StatTile size="sm" label="Actual TPS" value={core.actual_tps != null ? core.actual_tps.toFixed(2) : "—"} />
+                    <StatTile size="sm" label="Duration" value={fmtDuration(core.duration_seconds)} />
+                    <StatTile
+                      size="sm"
+                      label="Sent / Dead / Unconfirmed"
+                      value={`${fmtNumber(core.status_counts.SENT ?? 0)} / ${fmtNumber(core.status_counts.DEAD ?? 0)} / ${fmtNumber(
+                        core.status_counts.FAILED_UNCONFIRMED ?? 0
+                      )}`}
+                    />
+                  </div>
+                </Card>
+
+                <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+                  <BreakdownCard title="Zone performance" breakdown={core.zone_breakdown} />
+                  <BreakdownCard title="Channel performance" breakdown={core.channel_breakdown} />
+                  <BreakdownCard title="Performance by gender" breakdown={core.demographic_breakdown?.by_gender} />
+                  <BreakdownCard title="Performance by ARPU segment" breakdown={core.demographic_breakdown?.by_arpu_segment} />
+                </div>
+
+                {rollup.chat_engagement && (
+                  <Card className="mt-6">
+                    <CardHeader
+                      icon={<MessagesSquare />}
+                      title="Chatbot engagement"
+                      description="APU (active promo users), HGU (highly engaged users, more than 5 SMS) and engagement rate = HGU / APU."
+                    />
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5">
+                      <StatTile size="sm" label="APU" value={fmtNumber(rollup.chat_engagement.apu)} />
+                      <StatTile size="sm" label="HGU" value={fmtNumber(rollup.chat_engagement.hgu)} />
+                      <StatTile size="sm" label="Engagement rate" value={fmtPct(rollup.chat_engagement.engagement_rate)} />
+                      <StatTile size="sm" label="Avg messages / user" value={fmtNumber(rollup.chat_engagement.avg_messages_per_user, 1)} />
+                      <StatTile size="sm" label="Avg active days / user" value={fmtNumber(rollup.chat_engagement.avg_active_days_per_user, 1)} />
+                    </div>
+                    {daysActiveRows && daysActiveRows.length > 0 && (
+                      <div className="mt-6">
+                        <p className="eyebrow mb-3">Days active distribution (users)</p>
+                        <StackedBarChart rows={daysActiveRows} legend={[]} />
+                      </div>
+                    )}
+                  </Card>
+                )}
+
+                {rollup.provider_engagement && (
+                  <Card className="mt-6">
+                    <CardHeader
+                      icon={<Stethoscope />}
+                      title="Provider (doctor discovery) engagement"
+                      description="Customers who had a provider surfaced or viewed during the run window: the closest available proxy for doctor calls (no telephony call log exists)."
+                    />
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                      <StatTile size="sm" label="Audience" value={fmtNumber(rollup.provider_engagement.audience_size)} />
+                      <StatTile size="sm" label="Engaged" value={fmtNumber(rollup.provider_engagement.engaged_count)} />
+                      <StatTile size="sm" label="Engagement rate" value={fmtPct(rollup.provider_engagement.engagement_rate)} />
+                      <StatTile size="sm" label="Total events" value={fmtNumber(rollup.provider_engagement.total_events)} />
+                    </div>
+                  </Card>
+                )}
+
+                <Card className="mt-6">
+                  <CardHeader
+                    icon={<TrendingUp />}
+                    title="Subscription conversion"
+                    description="By product code. Reports correlation among the run's audience, not proven causation."
+                  />
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+                    <Input wrapperClassName="flex-1" label="Product code" value={productCode} onChange={(e) => setProductCode(e.target.value)} />
+                    <Button icon={<TrendingUp />} loading={checking} onClick={onCheckConversion} disabled={!productCode.trim()}>
+                      Check conversion
+                    </Button>
+                  </div>
+                  {conversion && (
+                    <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3">
+                      <StatTile size="sm" label="Audience" value={fmtNumber(conversion.audience_size)} />
+                      <StatTile size="sm" label="Subscribed" tone="success" value={fmtNumber(conversion.subscribed_count)} />
+                      <StatTile size="sm" label="Conversion rate" value={fmtPct(conversion.conversion_rate)} />
+                    </div>
+                  )}
+                </Card>
+              </>
+            )
           )}
         </>
       )}
