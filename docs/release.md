@@ -68,3 +68,28 @@ CRITICAL alerts; `select count(*) from campaign.campaign_runs where status in
 | 16 | Consent/DND/exclusion: generic `AFYACALL_SUBSCRIBER` exclusion default, DND union of active lists, 7-day cooldown | unchanged |
 | 17 | Legacy runner not retired | owner decision after rollout |
 | 18 | Production Docker log rotation (unbounded today, Phase 1 P1-7) | recommended |
+
+## 5. Campaign Intelligence v1.0 upgrade (0015 → 0018)
+
+The upgrade is additive and touches the `campaign` schema only. The switches stay as they are (OFF). Nothing
+activates automatically: plans start as DRAFT, and existing campaigns keep their approvals, because the
+strategy keys enter the approval hash only when they differ from their defaults.
+
+1. Pre-flight as in §1, with `alembic current` = `0015`. Take a verified backup.
+2. `docker compose build && docker compose run --rm migrate && docker compose up -d`.
+   * 0016 seeds the frequency ledger: engine contacts from the last 168 h, plus one weight-2 hold per MSISDN
+     that still has a legacy cooldown.
+   * 0017 and 0018 create empty tables.
+3. Verify:
+   * `alembic current` = `0018`
+   * `select count(*), min(contacted_at) from campaign.contact_frequency where source='LEGACY_IMPORT'`
+     matches the MSISDNs that still have a legacy cooldown
+   * worker-analytics logs `analytics.refresh` without failures within 10 min
+4. Rollback:
+   * Stop the new containers.
+   * `alembic downgrade 0015`. This drops the ledger, templates, variants, plans and projections, and maps
+     `FREQUENCY_CAP` / `NOT_SUBSCRIBED` / `LIFECYCLE_NOT_MATCHED` / `NO_VARIANT` suppression reasons back
+     to legacy reasons.
+   * Redeploy the v0.2.0 images.
+
+   Cooldown continues to protect customers after a rollback.

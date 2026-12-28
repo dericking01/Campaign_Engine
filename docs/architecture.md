@@ -827,3 +827,73 @@ with `flock`) and e-mails `derrick@afyacall.co.tz` through the existing AfyaCall
   and one recovery e-mail after 2 clear runs.
 * **State and logs:** state is kept in `/var/lib/campaign-engine-monitor/state.json`. The log
   (`/var/log/campaign-engine-monitor.log`) is capped at 1 MB with one rotation.
+
+## Campaign Intelligence Platform v1.0 (2026-12-29)
+
+Migrations 0016–0018 add tables to the `campaign` schema only. External schemas are read, never altered.
+
+**Frequency cap** (`frequency_service`, `contact_frequency`): at most **2 campaign messages per MSISDN in any
+rolling 168 h**, across all campaigns, products, channels and categories. The cap is a code constant.
+PostgreSQL is the ledger.
+* `claim_message` reserves a ledger row under a per-MSISDN advisory lock. A denied reservation suppresses the
+  message as `FREQUENCY_CAP`.
+* The dispatcher re-verifies the reservation after the rate-limiter wait and fails closed.
+* Outcome mapping:
+  * SENT → CONTACTED
+  * FAILED_UNCONFIRMED and expired claims → AMBIGUOUS (counted until reconciled)
+  * DEAD, transient retries and confirmed-not-sent → RELEASED
+* Audience generation, the eligibility prefilter and run-start suppression exclude customers who are already
+  at the cap.
+* Legacy history is incomplete, so each legacy cooldown becomes a weight-2 hold ending when that cooldown
+  ends. Staff compliance copies, OTP and transactional SMS are outside the ledger.
+* Ledger rows are kept for 31 days (attribution).
+
+**Message library** (`template_service`): templates with DRAFT/APPROVED/ARCHIVED status and immutable
+versions (enforced by a DB trigger).
+* Editing content creates a new version and returns the template to DRAFT.
+* Every placeholder needs a fallback. `{{zone}}` is resolved per customer.
+* Segments use GSM-7/UCS-2 (`campaigns/encoding.py`).
+* A campaign variant binds an approved version id and a body snapshot. Each message stores `variant_key`
+  and `template_version_id`, so history never changes.
+
+**Campaign types** (`strategy_service`):
+* GENERAL and LIFECYCLE: one variant.
+* SMART: ordered rules over the registered attributes, plus one fallback. Overlaps are reported as
+  conflicts in the preview.
+* AB: deterministic `hashtextextended(msisdn:campaign)` buckets, with an optional holdout that is never
+  messaged.
+* SERIES: one step per run, at least `step_gap_days` apart. The series stops after its last step.
+
+Intent is separate from type. `subscriber_policy` defaults to `EXCLUDE_SUBSCRIBED`.
+`TARGET_ACTIVE_SUBSCRIBERS` requires product codes and is refused for ACQUISITION. A customer who
+unsubscribes before dispatch is suppressed as `NOT_SUBSCRIBED`.
+
+Rules may use only attributes that exist. Gender and age are listed as unavailable.
+
+**Planner** (`plan_service`): a plan entry is a `schedules` row with `plan_id`, so the existing scheduler
+executes it.
+* Recurrence is NONE, WEEKLY or MONTHLY. A day past the end of the month falls on the month's last day.
+* Each entry has a priority (lower runs first) and an optional `daily_target`, which scales the zone
+  quotas.
+* One approval covers the whole plan. It approves each entry campaign's current configuration and stores a
+  hash over the plan, its entries and those configurations. Any material change invalidates the plan, and
+  nothing in it executes until it is approved again.
+* The calendar shows estimates, capacity, and warnings for frequency-cap pressure and double booking.
+
+**Intelligence** (`analytics/intelligence_refresh.py` in worker-analytics every 5 min; `intelligence_service`):
+* Bounded incremental projections, read with id or partition cursors from:
+  * `subscription.opt_in_logs` / `churn_logs` / `subscription_usages`
+  * `billing.icg_payments`
+  * `chat.incoming_sms_logs`
+  * consent (`customer.customers.dnd_enabled`, `customer.blacklists`), which becomes a system DND list
+* Lifecycle stage is derived per plan code.
+* Attribution uses the **last confirmed (CONTACTED) touch** within `attribution_window_days` (default 7).
+  Each source event is credited at most once (PK).
+* Contacted, accepted, attributed and causal results are kept separate. Causal results come only from A/B
+  experiments: intention-to-treat against holdout or control, with Wilson CIs and a Bonferroni-corrected
+  z-test. INSUFFICIENT_DATA is returned below 200 per arm or 20 conversions.
+* No delivery-report or SMS-cost data exists, so both are reported unavailable.
+* Exports require `reports:export`. No MSISDN is ever returned.
+
+**New alerts:** `frequency_cap_violation` (sent at once), `scheduled_execution_missed`,
+`variant_assignment_mismatch`, `analytics_refresh_failing` and `attribution_inconsistency`.
