@@ -77,6 +77,9 @@ def test_metrics_reconcile_with_messages_and_sources(db, published, src):
     assert detail["runs"][0]["contacted"] == 4 and detail["by_zone"][0]["contacted"] == 4
     by = svc.messages(db, F(), "zone")["rows"]
     assert by[0]["key"] == "Z1" and by[0]["contacted"] == 4 and by[0]["low_sample"]
+    for g in ("template", "variant", "campaign_type", "product", "hour"):  # every grouping, with and without zone
+        assert sum(r["contacted"] for r in svc.messages(db, F(), g)["rows"]) == 4, g
+        assert sum(r["contacted"] for r in svc.messages(db, F(zone="Z1"), g)["rows"]) == 4, g
     # Zone filter that matches nothing yields zeros, not the unfiltered totals.
     mz = {x["key"]: x for x in svc.overview(db, F(zone="NOPE"))["metrics"]}
     assert mz["contacted"]["value"] == 0 and mz["activations"]["value"] == 0

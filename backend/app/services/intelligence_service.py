@@ -566,15 +566,15 @@ def churn(db: Session, f: Filters) -> dict:
 
 _GROUPS = {
     # group_by: (key over messages m / campaign c / audience am, key over outcomes ao, label SQL over key k)
-    "template": ("m.template_version_id::text", "ao.template_version_id::text",
+    "template": ("COALESCE(m.template_version_id::text, '-')", "COALESCE(ao.template_version_id::text, '-')",
                  "(SELECT t.name || ' v' || v.version FROM campaign.message_template_versions v "
                  "JOIN campaign.message_templates t ON t.id = v.template_id WHERE v.id::text = k)"),
     "variant": ("COALESCE(m.variant_key, '-')", "COALESCE(ao.variant_key, '-')", "k"),
     "campaign_type": ("COALESCE(c.campaign_type, 'GENERAL')", "COALESCE(c.campaign_type, 'GENERAL')", "k"),
     "product": ("COALESCE(c.product_exclusion_codes[1], '-')", "COALESCE(c.product_exclusion_codes[1], '-')", "k"),
     "zone": ("COALESCE(am.zone, '-')", "COALESCE(am.zone, '-')", "k"),
-    "hour": ("lpad(extract(hour FROM m.updated_at AT TIME ZONE 'Africa/Dar_es_Salaam')::text, 2, '0') || ':00'",
-             "lpad(extract(hour FROM ao.contacted_at AT TIME ZONE 'Africa/Dar_es_Salaam')::text, 2, '0') || ':00'",
+    "hour": ("lpad(extract(hour FROM m.updated_at AT TIME ZONE 'Africa/Dar_es_Salaam')::text, 2, '0') || chr(58) || '00'",
+             "lpad(extract(hour FROM ao.contacted_at AT TIME ZONE 'Africa/Dar_es_Salaam')::text, 2, '0') || chr(58) || '00'",
              "k"),
 }
 
@@ -595,7 +595,7 @@ def messages(db: Session, f: Filters, group_by: str) -> dict:
         JOIN campaign.messages m ON m.campaign_run_id = rm.campaign_run_id AND m.status = 'SENT'
         {am_m if group_by == 'zone' or f.zone else ''}
         WHERE {Filters.RUNS} AND (CAST(:ch AS text) IS NULL OR m.channel = :ch)
-          AND (CAST(:z AS text) IS NULL OR am.zone = :z)
+          {'AND am.zone = :z' if f.zone else ''}
         GROUP BY 1"""), p)}
     outs = {r.k: r for r in db.execute(text(f"""
         SELECT {ok} AS k, count(*) FILTER (WHERE ao.outcome_type = 'ACTIVATION') AS a,
@@ -614,7 +614,8 @@ def messages(db: Session, f: Filters, group_by: str) -> dict:
         n, o = int(contacted.get(k) or 0), outs.get(k)
         a, e = (int(o.a), int(o.e)) if o else (0, 0)
         rev, oo = (float(o.rev), int(o.o)) if o else (0.0, 0)
-        rows.append({"key": k, "label": labels.get(k) or k, "sample_size": n, "contacted": n, "activations": a,
+        label_k = labels.get(k) or ("No template" if group_by == "template" and k == "-" else k)
+        rows.append({"key": k, "label": label_k, "sample_size": n, "contacted": n, "activations": a,
                      "conversion_rate": _rate(a, n), "engaged": e, "engagement_rate": _rate(e, n),
                      "revenue_tzs": rev, "revenue_per_contact": _rate(rev, n), "opt_outs": oo,
                      "opt_out_rate": _rate(oo, n), "low_sample": n < LOW_SAMPLE})
