@@ -1,17 +1,52 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Archive, CalendarClock, CheckCircle2, Copy, Pencil, Rocket, ShieldCheck, Users, XCircle } from "lucide-react";
-import { api, ApiError } from "@/services/api";
+import Link from "next/link";
+import {
+  Archive,
+  ArchiveRestore,
+  BrainCircuit,
+  CheckCircle2,
+  Copy,
+  GitBranch,
+  LayoutList,
+  Pencil,
+  Rocket,
+  ShieldCheck,
+  Users,
+  X,
+  XCircle,
+} from "lucide-react";
+import { api } from "@/services/api";
 import { useAuth } from "@/features/auth/AuthProvider";
-import type { AudienceMembersPage, CampaignDetail, CampaignRun, ScheduleConfig } from "@/types";
-import { Alert, Badge, Button, Card, CardHeader, Checkbox, EmptyState, Input, Select, Table, TBody, TD, TH, THead, TR } from "@/components/ui";
+import { errorMessage, useResource } from "@/lib/hooks";
+import { fmtDate, fmtDateTime, fmtNumber, humanize, todayEAT } from "@/lib/format";
+import type { AudienceMembersPage, CampaignDetail, CampaignRun } from "@/types";
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  Checkbox,
+  DataTable,
+  DescriptionList,
+  EmptyState,
+  ErrorState,
+  Input,
+  Section,
+  Skeleton,
+  SkeletonRows,
+  TabPanel,
+  Tabs,
+  useConfirm,
+  useToast,
+} from "@/components/ui";
+import { ScheduleEditor } from "./ScheduleEditor";
+import { VariantsEditor } from "./VariantsEditor";
 
-const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const ACTIVE_RUN = ["PENDING", "AUDIENCE_GENERATING", "READY", "SCHEDULED", "RUNNING", "PAUSED"];
-const todayEAT = () => new Date(Date.now() + 3 * 3600_000).toISOString().slice(0, 10);
-
-type Msg = { text: string; tone: "success" | "error" | "warning" } | null;
+const PREVIEWABLE = ["READY", "SCHEDULED", "RUNNING", "PAUSED", "COMPLETED"];
+type TabKey = "overview" | "strategy" | "runs";
 
 function approvalTone(c: CampaignDetail): "success" | "warning" | "danger" {
   if (c.approval.approved) return "success";
@@ -22,40 +57,39 @@ export function CampaignDetailPanel({
   campaignId,
   onEdit,
   onChanged,
+  onClose,
 }: {
   campaignId: number;
   onEdit: (c: CampaignDetail) => void;
   onChanged: (selectId?: number) => void;
+  onClose: () => void;
 }) {
   const { can } = useAuth();
-  const [c, setC] = useState<CampaignDetail | null>(null);
+  const toast = useToast();
+  const confirm = useConfirm();
+  const [tab, setTab] = useState<TabKey>("overview");
+  const detail = useResource(() => api.campaignDetail(campaignId), [campaignId]);
   const [runs, setRuns] = useState<CampaignRun[] | null>(null);
-  const [msg, setMsg] = useState<Msg>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [note, setNote] = useState("");
   const [authoriseAutomation, setAuthoriseAutomation] = useState(false);
   const [runDate, setRunDate] = useState(todayEAT());
   const [membersRunId, setMembersRunId] = useState<number | null>(null);
   const [members, setMembers] = useState<AudienceMembersPage | null>(null);
-  const [sched, setSched] = useState<ScheduleConfig>({
-    schedule_type: "RECURRING", weekdays: [1, 2, 3, 4, 5], window_start: "08:00", window_end: "18:30",
-    prepare_minutes_before: 30, continue_next_window: false, catch_up_missed: false, start_date: todayEAT(),
-  });
+  const reloadDetail = detail.reload;
 
-  const refresh = useCallback(() => {
-    api.campaignDetail(campaignId).then((d) => {
-      setC(d);
-      if (d.schedule) {
-        setSched({ ...d.schedule, window_start: d.schedule.window_start.slice(0, 5),
-          window_end: d.schedule.window_end.slice(0, 5) });
-      }
-    }).catch(() => setC(null));
-    api.campaignRuns()
+  const loadRuns = useCallback(() => {
+    api
+      .campaignRuns()
       .then((all) => setRuns(all.filter((r) => r.campaign_id === campaignId).sort((a, b) => b.id - a.id)))
-      .catch(() => setRuns([]));
+      .catch(() => setRuns((r) => r ?? []));
   }, [campaignId]);
 
-  useEffect(() => { refresh(); }, [refresh]);
+  const refresh = useCallback(() => {
+    reloadDetail();
+    loadRuns();
+  }, [reloadDetail, loadRuns]);
+
+  useEffect(() => loadRuns(), [loadRuns]);
   useEffect(() => {
     if (!runs?.some((r) => ["PENDING", "AUDIENCE_GENERATING"].includes(r.status))) return;
     const t = setInterval(refresh, 3000);
@@ -68,245 +102,371 @@ export function CampaignDetailPanel({
 
   async function act(name: string, fn: () => Promise<unknown>, ok: string, after?: (r: unknown) => void) {
     setBusy(name);
-    setMsg(null);
     try {
       const r = await fn();
-      setMsg({ text: ok, tone: "success" });
+      toast.success(ok);
       after?.(r);
       refresh();
       onChanged();
     } catch (err) {
-      setMsg({ text: err instanceof ApiError ? err.message : `Could not ${name}`, tone: "error" });
+      toast.error(`Could not ${name}`, errorMessage(err));
     } finally {
       setBusy(null);
     }
   }
 
-  if (!c) return <Card className="mt-5"><p className="text-[13.5px] text-ink-muted">Loading campaign…</p></Card>;
+  if (detail.error && !detail.data) {
+    return (
+      <Card className="mt-6">
+        <ErrorState error={detail.error} title="Could not load this campaign" onRetry={detail.reload} />
+      </Card>
+    );
+  }
+  const c = detail.data;
+  if (!c) {
+    return (
+      <Card className="mt-6" aria-busy="true">
+        <Skeleton className="h-6 w-64" />
+        <Skeleton className="mt-3 h-4 w-96 max-w-full" />
+        <SkeletonRows rows={4} className="px-0" />
+      </Card>
+    );
+  }
+
   const archived = !!c.archived_at;
   const hasActiveRun = c.active_run_id != null;
+  const canConfigure = can("campaign:configure");
+
+  async function approve(campaign: CampaignDetail) {
+    const note = await confirm({
+      title: `Approve “${campaign.name}”?`,
+      description: "Approval binds the exact configuration, content, audience rules and schedule shown. Any later change returns the campaign to pending approval.",
+      body: authoriseAutomation ? (
+        <p>
+          <b className="text-ink">Automation is authorised:</b> runs will start unattended on the schedule.
+        </p>
+      ) : (
+        <p>Runs will still need a manual start (automation not authorised).</p>
+      ),
+      reason: { label: "Approval note", placeholder: "e.g. Content reviewed with marketing" },
+      confirmLabel: "Approve campaign",
+    });
+    if (note === null) return;
+    act("approve", () => api.approveCampaign(campaign.id, note, authoriseAutomation), "Campaign approved.");
+  }
+
+  async function reject(campaign: CampaignDetail) {
+    const note = await confirm({
+      title: `Reject “${campaign.name}”?`,
+      description: "The campaign cannot run and any automation authorisation is removed.",
+      reason: { label: "Reason", required: true, placeholder: "What must change before approval?" },
+      confirmLabel: "Reject",
+      tone: "danger",
+    });
+    if (note === null) return;
+    act("reject", () => api.rejectCampaign(campaign.id, note), "Campaign rejected; automation removed.");
+  }
+
+  async function toggleArchive(campaign: CampaignDetail) {
+    if (!archived) {
+      const ok = await confirm({
+        title: `Archive “${campaign.name}”?`,
+        description: "Its schedule is cancelled and it disappears from the default list. You can unarchive it later.",
+        confirmLabel: "Archive",
+        tone: "danger",
+      });
+      if (ok === null) return;
+    }
+    act(archived ? "unarchive" : "archive", () => api.archiveCampaign(campaign.id, !archived), archived ? "Campaign unarchived." : "Archived; schedule cancelled.");
+  }
+
+  async function generate(campaign: CampaignDetail) {
+    const ok = await confirm({
+      title: `Generate the audience for ${fmtDate(runDate)}?`,
+      description:
+        "Creates a run and builds its audience from the current base version with DND, subscriber, cooldown and frequency-cap exclusions. Nothing is sent until the run is started.",
+      confirmLabel: "Generate audience",
+    });
+    if (ok === null) return;
+    act("generate audience", () => api.createCampaignRun(campaign.id, runDate), `Audience generation requested for ${fmtDate(runDate)}.`);
+  }
 
   return (
-    <Card className="mt-5 animate-slide-up">
-      <CardHeader
-        title={c.name}
-        description={c.description ?? "Configure, approve and schedule this campaign."}
-        action={
-          <div className="flex gap-2">
-            {archived && <Badge tone="neutral">Archived</Badge>}
-            <span data-testid="approval-badge">
-              <Badge tone={approvalTone(c)}>
-                {c.approval.changed_since_approval ? "CHANGED SINCE APPROVAL" : c.approval_status}
-              </Badge>
-            </span>
-            {c.automation_enabled && c.approval.approved && <Badge tone="brand">Automation authorised</Badge>}
-          </div>
-        }
-      />
-
-      {msg && <Alert tone={msg.tone === "success" ? "success" : msg.tone === "warning" ? "warning" : "error"} className="mb-4">{msg.text}</Alert>}
-
-      <div className="mb-5 flex flex-wrap gap-2">
-        {can("campaign:configure") && !archived && (
-          <Button size="sm" variant="outline" icon={<Pencil />} disabled={hasActiveRun}
-            title={hasActiveRun ? "A run is active - stop or finish it before editing" : undefined}
-            onClick={() => onEdit(c)}>Edit</Button>
-        )}
-        {can("campaign:create") && (
-          <Button size="sm" variant="outline" icon={<Copy />} loading={busy === "duplicate"}
-            onClick={() => act("duplicate", () => api.duplicateCampaign(c.id), "Duplicated - the copy needs its own approval.",
-              (r) => onChanged((r as { id: number }).id))}>Duplicate</Button>
-        )}
-        {can("campaign:configure") && (
-          <Button size="sm" variant="ghost" icon={<Archive />} loading={busy === "archive"} disabled={hasActiveRun && !archived}
-            onClick={() => act("archive", () => api.archiveCampaign(c.id, !archived), archived ? "Unarchived." : "Archived; schedule cancelled.")}>
-            {archived ? "Unarchive" : "Archive"}
-          </Button>
-        )}
-      </div>
-
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-        <section className="rounded-lg border border-line p-4">
-          <h3 className="mb-2 text-[13px] font-semibold text-ink">Configuration</h3>
-          <dl className="grid grid-cols-2 gap-x-3 gap-y-1 text-[12.5px]">
-            <dt className="text-ink-faint">Channels</dt><dd>{c.channels.join(", ")}</dd>
-            <dt className="text-ink-faint">Base</dt><dd>#{c.base_id}</dd>
-            <dt className="text-ink-faint">Exclusions</dt><dd>{c.product_exclusion_codes.join(", ") || "none"}</dd>
-            <dt className="text-ink-faint">Cooldown</dt><dd>{c.cooldown_days} days</dd>
-            <dt className="text-ink-faint">Allocation</dt>
-            <dd>{c.zone_quota_mode === "PERCENT" ? `${c.daily_target?.toLocaleString()} / day, %` : "absolute"} ·{" "}
-              {c.zone_allocations.map((a) => `${a.zone_code} ${a.allocation_value}`).join(", ")}</dd>
-            <dt className="text-ink-faint">Sender</dt><dd>{c.sender_id || "channel default"}</dd>
-          </dl>
-          <h3 className="mb-1 mt-4 text-[13px] font-semibold text-ink">Content</h3>
-          {c.channels.map((ch) => (
-            <div key={ch} className="mb-2 text-[12.5px]">
-              <span className="font-medium">{ch}</span>{" "}
-              {c.content[ch] && <span className="text-ink-faint">({c.content[ch].encoding}, {c.content[ch].segments} seg)</span>}
-              <p className="whitespace-pre-wrap rounded bg-surface-subtle px-2 py-1 text-ink-muted">
-                {c.channel_messages[ch] || c.message_template || "—"}
-              </p>
+    <Card className="mt-6 animate-slide-up" padded={false} aria-label={`Campaign ${c.name}`}>
+      <div className="border-b border-line p-5 sm:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="min-w-0">
+            <p className="eyebrow mb-1.5">Campaign #{c.id}</p>
+            <h2 className="text-[19px] font-semibold tracking-tight text-ink">{c.name}</h2>
+            <p className="mt-1 max-w-2xl text-[13px] text-ink-muted">{c.description ?? "Configure, approve and schedule this campaign."}</p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              {archived && <Badge tone="neutral">Archived</Badge>}
+              <span data-testid="approval-badge">
+                <Badge tone={approvalTone(c)} dot>
+                  {c.approval.changed_since_approval ? "CHANGED SINCE APPROVAL" : c.approval_status ?? "PENDING_APPROVAL"}
+                </Badge>
+              </span>
+              {c.automation_enabled && c.approval.approved && <Badge tone="brand">Automation authorised</Badge>}
+              <Badge tone="info">{c.campaign_type === "AB" ? "A/B test" : humanize(c.campaign_type ?? "GENERAL")}</Badge>
+              {c.intent && <Badge tone="neutral">{humanize(c.intent)}</Badge>}
             </div>
-          ))}
-          {c.content_errors.length > 0 && <Alert tone="error">{c.content_errors.join("; ")}</Alert>}
-        </section>
-
-        <section className="rounded-lg border border-line p-4">
-          <h3 className="mb-2 flex items-center gap-2 text-[13px] font-semibold text-ink"><ShieldCheck className="h-4 w-4" /> Approval</h3>
-          <p className="mb-3 text-[12.5px] text-ink-muted">
-            Approval covers the exact configuration, content and schedule shown. Any change returns the campaign to
-            pending approval and removes automation authorisation. No run can start without approval.
-          </p>
-          {c.approved_at && (
-            <p className="mb-3 text-[12px] text-ink-faint">Approved {new Date(c.approved_at).toLocaleString()} by user #{c.approved_by}
-              {c.approval_note ? ` - "${c.approval_note}"` : ""}</p>
-          )}
-          {can("campaign:approve") && !archived && (
-            <div className="space-y-3">
-              <Input label="Approval note" value={note} onChange={(e) => setNote(e.target.value)} placeholder="e.g. Content reviewed with marketing" />
-              <Checkbox label="Authorise unattended automatic execution on the schedule" checked={authoriseAutomation}
-                onChange={(e) => setAuthoriseAutomation(e.target.checked)} />
-              <div className="flex gap-2">
-                <Button size="sm" icon={<CheckCircle2 />} loading={busy === "approve"} data-testid="approve-btn"
-                  onClick={() => act("approve", () => api.approveCampaign(c.id, note, authoriseAutomation), "Approved.")}>Approve</Button>
-                <Button size="sm" variant="danger" icon={<XCircle />} loading={busy === "reject"}
-                  onClick={() => act("reject", () => api.rejectCampaign(c.id, note), "Rejected; automation removed.")}>Reject</Button>
-              </div>
-            </div>
-          )}
-        </section>
-      </div>
-
-      <section className="mt-5 rounded-lg border border-line p-4" data-testid="schedule-editor">
-        <h3 className="mb-1 flex items-center gap-2 text-[13px] font-semibold text-ink"><CalendarClock className="h-4 w-4" /> Schedule (Africa/Dar_es_Salaam)</h3>
-        <p className="mb-3 text-[12.5px] text-ink-muted">
-          Status: <Badge>{c.schedule?.status ?? "NONE"}</Badge>{" "}
-          {c.next_planned_dates.length > 0 && <>Next: {c.next_planned_dates.join(", ")}</>}
-        </p>
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <Select label="Type" value={sched.schedule_type}
-            onChange={(e) => setSched({ ...sched, schedule_type: e.target.value as ScheduleConfig["schedule_type"] })}>
-            <option value="RECURRING">Recurring</option>
-            <option value="ONE_TIME">One time</option>
-          </Select>
-          {sched.schedule_type === "ONE_TIME" ? (
-            <Input label="Date" type="date" value={sched.run_date ?? ""} onChange={(e) => setSched({ ...sched, run_date: e.target.value })} />
-          ) : (
-            <>
-              <Input label="From" type="date" value={sched.start_date ?? ""} onChange={(e) => setSched({ ...sched, start_date: e.target.value || null })} />
-              <Input label="Until (optional)" type="date" value={sched.end_date ?? ""} onChange={(e) => setSched({ ...sched, end_date: e.target.value || null })} />
-            </>
-          )}
-          <Input label="Prepare (minutes before)" type="number" min={0} max={720} value={sched.prepare_minutes_before}
-            onChange={(e) => setSched({ ...sched, prepare_minutes_before: Number(e.target.value) })} />
-          <Input label="Window start" type="time" value={sched.window_start} onChange={(e) => setSched({ ...sched, window_start: e.target.value })} />
-          <Input label="Window end" type="time" value={sched.window_end} onChange={(e) => setSched({ ...sched, window_end: e.target.value })} />
-        </div>
-        {sched.schedule_type === "RECURRING" && (
-          <div className="mt-3 flex flex-wrap gap-4">
-            {WEEKDAYS.map((d, i) => (
-              <Checkbox key={d} label={d} checked={(sched.weekdays ?? []).includes(i + 1)}
-                onChange={() => {
-                  const w = new Set(sched.weekdays ?? []);
-                  if (w.has(i + 1)) w.delete(i + 1); else w.add(i + 1);
-                  setSched({ ...sched, weekdays: Array.from(w).sort() });
-                }} />
-            ))}
           </div>
-        )}
-        <div className="mt-3 flex flex-wrap gap-5">
-          <Checkbox label="Continue unfinished run in the next window (otherwise it is stopped)" checked={sched.continue_next_window}
-            onChange={(e) => setSched({ ...sched, continue_next_window: e.target.checked })} />
-          <Checkbox label="Catch up a missed start later in the window (default: skip)" checked={sched.catch_up_missed}
-            onChange={(e) => setSched({ ...sched, catch_up_missed: e.target.checked })} />
-        </div>
-        {can("campaign:configure") && !archived && (
-          <div className="mt-4 flex flex-wrap gap-2">
-            <Button size="sm" loading={busy === "schedule"} data-testid="save-schedule"
-              onClick={() => act("schedule", () => api.setSchedule(c.id, sched), "Schedule saved.",
-                (r) => (r as { approval_reset: boolean }).approval_reset &&
-                  setMsg({ text: "Schedule saved - the change voided the approval; re-approve to run.", tone: "warning" }))}>
-              Save schedule
+          <div className="flex flex-wrap items-center gap-2">
+            {canConfigure && !archived && (
+              <Button
+                size="sm"
+                variant="outline"
+                icon={<Pencil />}
+                disabled={hasActiveRun}
+                title={hasActiveRun ? "A run is active - stop or finish it before editing" : undefined}
+                onClick={() => onEdit(c)}
+              >
+                Edit
+              </Button>
+            )}
+            {can("campaign:create") && (
+              <Button
+                size="sm"
+                variant="outline"
+                icon={<Copy />}
+                loading={busy === "duplicate"}
+                onClick={() => act("duplicate", () => api.duplicateCampaign(c.id), "Duplicated - the copy needs its own approval.", (r) => onChanged((r as { id: number }).id))}
+              >
+                Duplicate
+              </Button>
+            )}
+            {canConfigure && (
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={archived ? <ArchiveRestore /> : <Archive />}
+                loading={busy === "archive" || busy === "unarchive"}
+                disabled={hasActiveRun && !archived}
+                onClick={() => toggleArchive(c)}
+              >
+                {archived ? "Unarchive" : "Archive"}
+              </Button>
+            )}
+            <Link
+              href={`/intelligence?campaign=${c.id}`}
+              className="focus-ring inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium text-accent-ink hover:bg-accent-soft"
+            >
+              <BrainCircuit className="h-4 w-4" aria-hidden="true" /> Open in Intelligence
+            </Link>
+            <Button size="icon-sm" variant="ghost" aria-label="Close campaign detail" onClick={onClose}>
+              <X className="h-4 w-4" />
             </Button>
-            {c.schedule && c.schedule.status === "ACTIVE" && (
-              <Button size="sm" variant="outline" onClick={() => act("disable", () => api.scheduleAction(c.id, "disable"), "Schedule disabled.")}>Disable</Button>
-            )}
-            {c.schedule && c.schedule.status === "DISABLED" && (
-              <Button size="sm" variant="outline" onClick={() => act("enable", () => api.scheduleAction(c.id, "enable"), "Schedule enabled.")}>Enable</Button>
-            )}
-            {c.schedule && (
-              <Button size="sm" variant="danger" onClick={() => act("cancel", () => api.scheduleAction(c.id, "cancel"), "Schedule cancelled.")}>Cancel schedule</Button>
-            )}
           </div>
-        )}
-        {c.schedule_executions.length > 0 && (
-          <div className="mt-4">
-            <p className="mb-1 text-[12px] font-semibold uppercase tracking-wide text-ink-faint">Automation decisions</p>
-            <Table>
-              <THead><TR><TH>Date</TH><TH>Decision</TH><TH>Run</TH><TH>Detail</TH></TR></THead>
-              <TBody>
-                {c.schedule_executions.map((e) => (
-                  <TR key={`${e.planned_date}-${e.action}`}>
-                    <TD>{e.planned_date}</TD><TD><Badge>{e.action}</Badge></TD>
-                    <TD>{e.campaign_run_id ?? "—"}</TD><TD className="text-[12px] text-ink-muted">{e.detail ?? ""}</TD>
-                  </TR>
-                ))}
-              </TBody>
-            </Table>
-          </div>
-        )}
-      </section>
-
-      <section className="mt-5">
-        <div className="flex flex-col gap-3 border-b border-line pb-4 sm:flex-row sm:items-end">
-          <div className="w-full sm:w-56">
-            <Input label="Manual run date" type="date" value={runDate} onChange={(e) => setRunDate(e.target.value)} />
-          </div>
-          <Button icon={<Rocket />} disabled={!can("campaign:configure") || archived || hasActiveRun} loading={busy === "generate"}
-            onClick={() => act("generate", () => api.createCampaignRun(c.id, runDate), `Audience generation requested for ${runDate}.`)}>
-            Generate audience (preview)
-          </Button>
         </div>
-        {!runs ? null : runs.length === 0 ? (
-          <EmptyState icon={<Rocket />} title="No runs yet" />
-        ) : (
-          <Table>
-            <THead><TR><TH>Run</TH><TH>Date</TH><TH>Status</TH><TH /></TR></THead>
-            <TBody>
-              {runs.slice(0, 20).map((r) => (
-                <TR key={r.id}>
-                  <TD>#{r.id}</TD><TD>{r.run_date}</TD>
-                  <TD><Badge>{r.status}</Badge>{r.status_reason ? <span className="ml-2 text-[12px] text-ink-faint">{r.status_reason}</span> : null}</TD>
-                  <TD>
-                    <div className="flex justify-end gap-2">
-                      {["READY", "SCHEDULED", "RUNNING", "PAUSED", "COMPLETED"].includes(r.status) && (
-                        <Button size="sm" variant="outline" icon={<Users />}
-                          onClick={() => setMembersRunId(membersRunId === r.id ? null : r.id)}>
-                          {membersRunId === r.id ? "Hide audience" : "Preview audience"}
-                        </Button>
-                      )}
-                      {r.status === "FAILED" && can("campaign:configure") && (
-                        <Button size="sm" variant="outline" onClick={() => act("regenerate", () => api.regenerateAudience(r.id), "Regeneration requested.")}>Regenerate</Button>
-                      )}
-                      {ACTIVE_RUN.includes(r.status) && <a className="text-[12.5px] text-brand-700 underline" href={`/runs?run=${r.id}`}>Monitor</a>}
+        {detail.error && (
+          <Alert tone="warning" className="mt-4">
+            Showing the last loaded state: {errorMessage(detail.error)}
+          </Alert>
+        )}
+      </div>
+
+      <div className="px-5 sm:px-6">
+        <Tabs
+          idBase={`campaign-${c.id}`}
+          aria-label="Campaign sections"
+          value={tab}
+          onChange={setTab}
+          items={[
+            { key: "overview", label: "Overview", icon: <LayoutList /> },
+            { key: "strategy", label: "Strategy & variants", icon: <GitBranch /> },
+            { key: "runs", label: "Runs & audience", icon: <Rocket />, count: runs?.length ?? null },
+          ]}
+        />
+      </div>
+
+      <div className="p-5 sm:p-6">
+        {tab === "overview" && (
+          <TabPanel idBase={`campaign-${c.id}`} tabKey="overview" className="space-y-5">
+            <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
+              <Section title="Configuration">
+                <DescriptionList
+                  items={[
+                    ["Channels", c.channels.join(", ")],
+                    ["Base", `#${c.base_id}`],
+                    ["Subscriber policy", humanize(c.subscriber_policy ?? "EXCLUDE_SUBSCRIBED")],
+                    ["Lifecycle segment", c.lifecycle_segment ? humanize(c.lifecycle_segment) : "Any"],
+                    ["Exclusions", c.product_exclusion_codes.join(", ") || "none"],
+                    ["DND list", c.dnd_list_id ? `#${c.dnd_list_id}` : "none"],
+                    ["Cooldown", `${c.cooldown_days} days${c.cooldown_category ? ` (${c.cooldown_category})` : ""}`],
+                    [
+                      "Allocation",
+                      `${c.zone_quota_mode === "PERCENT" ? `${fmtNumber(c.daily_target)} / day, by %` : "absolute per zone"} · ${c.zone_allocations
+                        .map((a) => `${a.zone_code} ${a.allocation_value}`)
+                        .join(", ")}`,
+                    ],
+                    ["Priority", String(c.priority)],
+                    ["Sender", c.sender_id || "channel default"],
+                    ["Staff copies", c.include_staff_notifications ? "yes" : "no"],
+                  ]}
+                />
+                <h4 className="mb-2 mt-5 text-[13px] font-semibold text-ink">Content</h4>
+                <div className="space-y-2.5">
+                  {c.channels.map((ch) => (
+                    <div key={ch}>
+                      <p className="mb-1 flex items-center gap-2 text-[12.5px] font-medium text-ink">
+                        {ch}
+                        {c.content[ch] && (
+                          <span className="font-normal text-ink-faint">
+                            {c.content[ch].encoding} · {c.content[ch].characters} chars · {c.content[ch].segments} seg
+                          </span>
+                        )}
+                      </p>
+                      <p className="whitespace-pre-wrap rounded-lg border border-line bg-surface px-3 py-2 text-[12.5px] text-ink-muted">
+                        {c.channel_messages[ch] || c.message_template || "—"}
+                      </p>
                     </div>
-                  </TD>
-                </TR>
-              ))}
-            </TBody>
-          </Table>
-        )}
-        {members && (
-          <div className="mt-4 rounded-lg border border-line p-3">
-            <p className="mb-2 text-[12px] font-semibold uppercase tracking-wide text-ink-faint">
-              Audience preview — {members.total.toLocaleString()} members (first 50; MSISDNs masked without PII permission)
-            </p>
-            <div className="grid grid-cols-2 gap-1 font-mono text-[12px] sm:grid-cols-4">
-              {members.items.map((m, i) => <span key={i}>{m.customer_msisdn} <span className="text-ink-faint">{m.zone}</span></span>)}
+                  ))}
+                </div>
+                {c.content_errors.length > 0 && (
+                  <Alert tone="error" className="mt-3">
+                    {c.content_errors.join("; ")}
+                  </Alert>
+                )}
+              </Section>
+
+              <Section
+                title={
+                  <span className="flex items-center gap-2">
+                    <ShieldCheck className="h-4 w-4 text-ink-faint" aria-hidden="true" /> Approval
+                  </span>
+                }
+                description="Approval covers the exact configuration, content, variants and schedule shown. Any change returns the campaign to pending approval and removes automation authorisation. No run can start without approval."
+              >
+                {c.approved_at && (
+                  <p className="mb-3 text-[12.5px] text-ink-muted">
+                    Approved {fmtDateTime(c.approved_at)} by user #{c.approved_by}
+                    {c.approval_note ? ` — “${c.approval_note}”` : ""}
+                  </p>
+                )}
+                {c.approval.changed_since_approval && (
+                  <Alert tone="warning" className="mb-3">
+                    The configuration changed after approval. Re-approve before the next run.
+                  </Alert>
+                )}
+                {can("campaign:approve") && !archived ? (
+                  <div className="space-y-4">
+                    <Checkbox
+                      label="Authorise unattended automatic execution"
+                      description="Runs start on the schedule without a manual start."
+                      checked={authoriseAutomation}
+                      onChange={(e) => setAuthoriseAutomation(e.target.checked)}
+                    />
+                    <div className="flex flex-wrap gap-2">
+                      <Button size="sm" icon={<CheckCircle2 />} loading={busy === "approve"} data-testid="approve-btn" onClick={() => approve(c)}>
+                        Approve
+                      </Button>
+                      <Button size="sm" variant="danger" icon={<XCircle />} loading={busy === "reject"} onClick={() => reject(c)}>
+                        Reject
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  !archived && <p className="text-[12.5px] text-ink-faint">Your role cannot approve campaigns.</p>
+                )}
+              </Section>
             </div>
-          </div>
+
+            <ScheduleEditor c={c} canConfigure={canConfigure} onChanged={refresh} />
+          </TabPanel>
         )}
-      </section>
+
+        {tab === "strategy" && (
+          <TabPanel idBase={`campaign-${c.id}`} tabKey="strategy">
+            <VariantsEditor campaign={c} canEdit={canConfigure} onSaved={refresh} />
+          </TabPanel>
+        )}
+
+        {tab === "runs" && (
+          <TabPanel idBase={`campaign-${c.id}`} tabKey="runs" className="space-y-5">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+              <div className="w-full sm:w-56">
+                <Input size="sm" label="Manual run date" type="date" value={runDate} onChange={(e) => setRunDate(e.target.value)} />
+              </div>
+              <Button
+                size="sm"
+                icon={<Rocket />}
+                disabled={!canConfigure || archived || hasActiveRun}
+                title={hasActiveRun ? "A run is already active for this campaign" : undefined}
+                loading={busy === "generate audience"}
+                onClick={() => generate(c)}
+              >
+                Generate audience
+              </Button>
+            </div>
+            <div className="overflow-hidden rounded-xl border border-line">
+              <DataTable
+                id="campaign-runs"
+                data={runs}
+                loading={!runs}
+                rowKey={(r) => r.id}
+                searchable={false}
+                pageSize={10}
+                initialSort={{ id: "id", desc: true }}
+                empty={<EmptyState compact icon={<Rocket />} title="No runs yet" description="Generate an audience to create the first run." />}
+                columns={[
+                  { id: "id", header: "Run", accessor: (r) => r.id, cell: (r) => <span className="font-medium">#{r.id}</span> },
+                  { id: "date", header: "Date", accessor: (r) => r.run_date, cell: (r) => fmtDate(r.run_date) },
+                  {
+                    id: "status",
+                    header: "Status",
+                    accessor: (r) => r.status,
+                    cell: (r) => (
+                      <span className="flex flex-wrap items-center gap-2">
+                        <Badge dot>{r.status}</Badge>
+                        {r.status_reason && <span className="text-[12px] text-ink-faint">{r.status_reason}</span>}
+                      </span>
+                    ),
+                  },
+                  {
+                    id: "actions",
+                    header: "",
+                    hideable: false,
+                    align: "right",
+                    cell: (r) => (
+                      <div className="flex justify-end gap-2">
+                        {PREVIEWABLE.includes(r.status) && (
+                          <Button size="xs" variant="outline" icon={<Users />} onClick={() => setMembersRunId(membersRunId === r.id ? null : r.id)}>
+                            {membersRunId === r.id ? "Hide audience" : "Audience sample"}
+                          </Button>
+                        )}
+                        {r.status === "FAILED" && canConfigure && (
+                          <Button size="xs" variant="outline" onClick={() => act("regenerate", () => api.regenerateAudience(r.id), "Regeneration requested.")}>
+                            Regenerate
+                          </Button>
+                        )}
+                        {ACTIVE_RUN.includes(r.status) && (
+                          <Link href={`/runs?run=${r.id}`} className="focus-ring inline-flex h-7 items-center rounded-md px-2 text-[12px] font-medium text-accent-ink hover:bg-accent-soft">
+                            Monitor
+                          </Link>
+                        )}
+                      </div>
+                    ),
+                  },
+                ]}
+              />
+            </div>
+            {members && (
+              <Section
+                title={`Audience sample — run #${membersRunId}`}
+                description={`${fmtNumber(members.total)} members · first 50 shown · MSISDNs are masked without PII permission.`}
+              >
+                <div className="grid grid-cols-1 gap-x-4 gap-y-1 font-mono text-[12px] sm:grid-cols-2 lg:grid-cols-4">
+                  {members.items.map((m, i) => (
+                    <span key={i} className="text-ink">
+                      {m.customer_msisdn} <span className="text-ink-faint">{m.zone}</span>
+                    </span>
+                  ))}
+                </div>
+              </Section>
+            )}
+          </TabPanel>
+        )}
+      </div>
     </Card>
   );
 }

@@ -1,460 +1,213 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Megaphone, Plus, X } from "lucide-react";
-import { api, ApiError } from "@/services/api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import { Megaphone, Plus } from "lucide-react";
+import { api } from "@/services/api";
 import { useAuth } from "@/features/auth/AuthProvider";
+import { useResource } from "@/lib/hooks";
+import { humanize } from "@/lib/format";
 import { CampaignDetailPanel } from "@/features/campaigns/CampaignDetailPanel";
-import { ContentEditor } from "@/features/campaigns/ContentEditor";
-import type {
-  CampaignBaseSummary,
-  CampaignDetail,
-  CampaignSummary,
-  ChannelConfigItem,
-  DndListSummary,
-  ZoneConfig,
-} from "@/types";
+import { CampaignForm } from "@/features/campaigns/CampaignForm";
+import { useBreadcrumbs } from "@/components/shell/Breadcrumbs";
+import type { CampaignDetail, CampaignSummary } from "@/types";
+import { CAMPAIGN_TYPES } from "@/types";
 import { PageHeader } from "@/components/PageHeader";
-import {
-  Alert,
-  Badge,
-  Button,
-  Card,
-  CardHeader,
-  Checkbox,
-  EmptyState,
-  Input,
-  Select,
-  Table,
-  TBody,
-  TD,
-  TH,
-  THead,
-  TR,
-} from "@/components/ui";
+import { Badge, Button, Card, Checkbox, DataTable, EmptyState, ErrorState, StatTile, type Column } from "@/components/ui";
 
-const CHANNELS = ["SMS", "IVR", "DOCTOR"] as const;
+function approvalTone(s?: string): "success" | "danger" | "warning" {
+  return s === "APPROVED" ? "success" : s === "REJECTED" ? "danger" : "warning";
+}
 
 export default function CampaignsPage() {
   const { can } = useAuth();
-  const [campaigns, setCampaigns] = useState<CampaignSummary[] | null>(null);
-  const [bases, setBases] = useState<CampaignBaseSummary[]>([]);
-  const [zones, setZones] = useState<ZoneConfig[]>([]);
-  const [dndLists, setDndLists] = useState<DndListSummary[]>([]);
-  const [channelConfigs, setChannelConfigs] = useState<ChannelConfigItem[]>([]);
-
-  const [showForm, setShowForm] = useState(false);
-  const [formMessage, setFormMessage] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-
-  const [name, setName] = useState("");
-  const [description, setDescription] = useState("");
-  const [channels, setChannels] = useState<Set<string>>(new Set(["SMS"]));
-  const [baseId, setBaseId] = useState("");
-  const [zoneQuotaMode, setZoneQuotaMode] = useState<"PERCENT" | "ABSOLUTE">("PERCENT");
-  const [dailyTarget, setDailyTarget] = useState("");
-  const [zoneAllocations, setZoneAllocations] = useState<Record<string, string>>({});
-  const [productExclusionCodes, setProductExclusionCodes] = useState("");
-  const [dndListId, setDndListId] = useState("");
-  const [cooldownDays, setCooldownDays] = useState("7");
-  const [cooldownCategory, setCooldownCategory] = useState("");
-  const [messageTemplate, setMessageTemplate] = useState("");
-  const [priority, setPriority] = useState("100");
-  const [senderId, setSenderId] = useState("");
-  const [includeStaffNotifications, setIncludeStaffNotifications] = useState(false);
-  const [channelMessages, setChannelMessages] = useState<Record<string, string>>({});
-  const [editingId, setEditingId] = useState<number | null>(null);
+  const router = useRouter();
+  const campaigns = useResource(() => api.campaigns(), []);
+  const [formOpen, setFormOpen] = useState(false);
+  const [editing, setEditing] = useState<CampaignDetail | null>(null);
   const [showArchived, setShowArchived] = useState(false);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const detailRef = useRef<HTMLDivElement>(null);
 
-  const [selectedCampaign, setSelectedCampaign] = useState<CampaignSummary | null>(null);
-  const refreshCampaigns = useCallback(() => {
-    api.campaigns().then(setCampaigns).catch(() => setCampaigns([]));
+  // Command palette "New campaign" -> /campaigns?new=1
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("new") === "1" && can("campaign:create")) {
+      setEditing(null);
+      setFormOpen(true);
+      router.replace("/campaigns");
+    }
+    const sel = params.get("campaign");
+    if (sel) setSelectedId(Number(sel));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => {
-    refreshCampaigns();
-    api.bases().then((data) => setBases(data as CampaignBaseSummary[])).catch(() => setBases([]));
-    api.zones().then(setZones).catch(() => setZones([]));
-    api.dndLists().then(setDndLists).catch(() => setDndLists([]));
-    api.channels().then(setChannelConfigs).catch(() => setChannelConfigs([]));
-  }, [refreshCampaigns]);
+  const all = campaigns.data;
+  const selected = all?.find((c) => c.id === selectedId) ?? null;
+  useBreadcrumbs(selected ? [{ label: selected.name }] : []);
 
-  const totalAllocation = useMemo(
-    () => Object.values(zoneAllocations).reduce((sum, v) => sum + (parseFloat(v) || 0), 0),
-    [zoneAllocations]
-  );
+  const visible = useMemo(() => (all ?? []).filter((c) => showArchived || !c.archived_at), [all, showArchived]);
+  const counts = useMemo(() => {
+    const live = (all ?? []).filter((c) => !c.archived_at);
+    return {
+      total: live.length,
+      approved: live.filter((c) => c.approval_status === "APPROVED").length,
+      pending: live.filter((c) => c.approval_status === "PENDING_APPROVAL" || !c.approval_status).length,
+      automated: live.filter((c) => c.automation_enabled).length,
+    };
+  }, [all]);
 
-  const senderIdHint = useMemo(() => {
-    const defaults = Array.from(channels)
-      .map((ch) => channelConfigs.find((c) => c.channel === ch)?.sender_id)
-      .filter((v): v is string => !!v);
-    const distinct = Array.from(new Set(defaults));
-    if (distinct.length === 0) return "Leave blank to use each channel's default sender ID.";
-    if (distinct.length === 1) return `Leave blank to use the default for ${Array.from(channels).join("/")}: "${distinct[0]}".`;
-    return `Selected channels have different defaults (${channelConfigs
-      .filter((c) => channels.has(c.channel))
-      .map((c) => `${c.channel}="${c.sender_id}"`)
-      .join(", ")}) - leave blank to use each channel's own default, or set one value to override all of them.`;
-  }, [channels, channelConfigs]);
-
-  function toggleChannel(channel: string) {
-    setChannels((prev) => {
-      const next = new Set(prev);
-      if (next.has(channel)) next.delete(channel);
-      else next.add(channel);
-      return next;
-    });
+  function select(c: CampaignSummary) {
+    setSelectedId((id) => (id === c.id ? null : c.id));
+    requestAnimationFrame(() => detailRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
   }
 
-  function resetForm() {
-    setName("");
-    setDescription("");
-    setChannels(new Set(["SMS"]));
-    setBaseId("");
-    setZoneQuotaMode("PERCENT");
-    setDailyTarget("");
-    setZoneAllocations({});
-    setProductExclusionCodes("");
-    setDndListId("");
-    setCooldownDays("7");
-    setCooldownCategory("");
-    setMessageTemplate("");
-    setPriority("100");
-    setSenderId("");
-    setIncludeStaffNotifications(false);
-    setChannelMessages({});
-    setEditingId(null);
-    setFormMessage(null);
-  }
-
-  function startEdit(c: CampaignDetail) {
-    setEditingId(c.id);
-    setName(c.name);
-    setDescription(c.description ?? "");
-    setChannels(new Set(c.channels));
-    setBaseId(String(c.base_id));
-    setZoneQuotaMode(c.zone_quota_mode);
-    setDailyTarget(c.daily_target ? String(c.daily_target) : "");
-    setZoneAllocations(Object.fromEntries(c.zone_allocations.map((a) => [a.zone_code, String(a.allocation_value)])));
-    setProductExclusionCodes(c.product_exclusion_codes.join(", "));
-    setDndListId(c.dnd_list_id ? String(c.dnd_list_id) : "");
-    setCooldownDays(String(c.cooldown_days));
-    setCooldownCategory(c.cooldown_category ?? "");
-    setMessageTemplate(c.message_template ?? "");
-    setChannelMessages(c.channel_messages ?? {});
-    setPriority(String(c.priority));
-    setSenderId(c.sender_id ?? "");
-    setIncludeStaffNotifications(c.include_staff_notifications);
-    setFormMessage(null);
-    setShowForm(true);
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }
-
-  async function onCreateCampaign(e: React.FormEvent) {
-    e.preventDefault();
-    setFormMessage(null);
-
-    const allocations = Object.entries(zoneAllocations)
-      .filter(([, v]) => v.trim() !== "" && parseFloat(v) > 0)
-      .map(([zone_code, v]) => ({ zone_code, allocation_value: parseFloat(v) }));
-
-    if (!name.trim()) return setFormMessage("Name is required.");
-    if (channels.size === 0) return setFormMessage("Select at least one channel.");
-    if (!baseId) return setFormMessage("Select a base.");
-    if (allocations.length === 0) return setFormMessage("Set at least one zone allocation.");
-    if (zoneQuotaMode === "PERCENT" && (!dailyTarget || Number(dailyTarget) <= 0)) {
-      return setFormMessage("Daily target is required for percentage-mode allocation.");
-    }
-
-    setSubmitting(true);
-    try {
-      const payload = {
-        name: name.trim(),
-        description: description.trim() || undefined,
-        channels: Array.from(channels),
-        base_id: Number(baseId),
-        zone_allocations: allocations,
-        zone_quota_mode: zoneQuotaMode,
-        daily_target: dailyTarget ? Number(dailyTarget) : undefined,
-        product_exclusion_codes: productExclusionCodes
-          .split(",")
-          .map((c) => c.trim())
-          .filter(Boolean),
-        dnd_list_id: dndListId ? Number(dndListId) : undefined,
-        cooldown_days: Number(cooldownDays) || 7,
-        cooldown_category: cooldownCategory.trim() || undefined,
-        message_template: messageTemplate.trim() || undefined,
-        priority: Number(priority) || 100,
-        sender_id: senderId.trim() || undefined,
-        include_staff_notifications: includeStaffNotifications,
-        channel_messages: Object.fromEntries(
-          Object.entries(channelMessages).filter(([ch, v]) => channels.has(ch) && v.trim())
-        ),
-      };
-      const created = editingId
-        ? await api.updateCampaign(editingId, payload)
-        : await api.createCampaign(payload);
-      resetForm();
-      setShowForm(false);
-      refreshCampaigns();
-      setSelectedCampaign(created);
-    } catch (err) {
-      setFormMessage(err instanceof ApiError ? err.message : "Could not save campaign");
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  function onSelectCampaign(c: CampaignSummary) {
-    setSelectedCampaign(selectedCampaign?.id === c.id ? null : c);
-  }
-
-  const visibleCampaigns = (campaigns ?? []).filter((c) => showArchived || !c.archived_at);
+  const columns: Column<CampaignSummary>[] = [
+    { id: "id", header: "ID", accessor: (c) => c.id, defaultHidden: true, cell: (c) => <span className="text-ink-faint">#{c.id}</span> },
+    {
+      id: "name",
+      header: "Name",
+      accessor: (c) => c.name,
+      hideable: false,
+      cell: (c) => <span className="font-medium text-ink">{c.name}</span>,
+    },
+    {
+      id: "type",
+      header: "Type",
+      accessor: (c) => c.campaign_type ?? "GENERAL",
+      cell: (c) => <span className="text-ink-muted">{c.campaign_type === "AB" ? "A/B" : humanize(c.campaign_type ?? "GENERAL")}</span>,
+    },
+    { id: "intent", header: "Intent", accessor: (c) => c.intent ?? "", defaultHidden: true, cell: (c) => <span className="text-ink-muted">{humanize(c.intent)}</span> },
+    { id: "channels", header: "Channels", accessor: (c) => c.channels.join(", "), cell: (c) => <span className="text-ink-muted">{c.channels.join(", ")}</span> },
+    { id: "status", header: "Status", accessor: (c) => (c.archived_at ? "ARCHIVED" : c.status), cell: (c) => <Badge dot>{c.archived_at ? "ARCHIVED" : c.status}</Badge> },
+    {
+      id: "approval",
+      header: "Approval",
+      accessor: (c) => c.approval_status ?? "",
+      cell: (c) => (
+        <span className="flex flex-wrap items-center gap-1">
+          <Badge tone={approvalTone(c.approval_status)}>{c.approval_status ?? "—"}</Badge>
+          {c.automation_enabled && <Badge tone="brand">AUTO</Badge>}
+        </span>
+      ),
+    },
+    { id: "priority", header: "Priority", accessor: (c) => c.priority, align: "right" },
+    {
+      id: "actions",
+      header: <span className="sr-only">Actions</span>,
+      menuLabel: "Actions",
+      hideable: false,
+      align: "right",
+      cell: (c) => (
+        <Button size="sm" variant={selectedId === c.id ? "subtle" : "ghost"} onClick={() => select(c)} aria-expanded={selectedId === c.id}>
+          {selectedId === c.id ? "Hide" : "View"}
+        </Button>
+      ),
+    },
+  ];
 
   return (
     <>
       <PageHeader
-        title="Campaigns"
-        description="Create, configure, and preview campaign audiences before scheduling."
+        eyebrow="Campaigns"
+        title="Campaign workspace"
+        description="Create, configure, approve and schedule campaigns. Strategy, variants and audience previews live in each campaign's detail."
         action={
           can("campaign:create") ? (
-            <Button icon={showForm ? <X /> : <Plus />} onClick={() => { if (showForm) resetForm(); setShowForm((v) => !v); }}>
-              {showForm ? "Cancel" : "New Campaign"}
+            <Button
+              icon={<Plus />}
+              onClick={() => {
+                setEditing(null);
+                setFormOpen(true);
+              }}
+            >
+              New Campaign
             </Button>
           ) : undefined
         }
       />
 
-      {showForm && (
-        <Card className="mb-5 animate-slide-up">
-          <CardHeader
-            title={editingId ? "Edit campaign" : "New campaign"}
-            description={editingId
-              ? "Saving a changed configuration returns an approved campaign to pending approval."
-              : "Configure the base, exclusions, quotas and content. The campaign needs approval before any run starts."}
-          />
-          <form onSubmit={onCreateCampaign} className="space-y-5">
-            {formMessage && <Alert tone="error">{formMessage}</Alert>}
-
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <Input label="Name" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. August ARPU Re-engagement" />
-              <Input
-                label="Description (optional)"
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-              />
-            </div>
-
-            <div>
-              <p className="mb-1.5 text-[13px] font-medium text-ink-muted">Channels</p>
-              <div className="flex gap-5">
-                {CHANNELS.map((c) => (
-                  <Checkbox key={c} label={c} checked={channels.has(c)} onChange={() => toggleChannel(c)} />
-                ))}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <Select label="Base" value={baseId} onChange={(e) => setBaseId(e.target.value)}>
-                <option value="">Select a base...</option>
-                {bases.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name}
-                  </option>
-                ))}
-              </Select>
-              <Select
-                label="DND list (optional)"
-                value={dndListId}
-                onChange={(e) => setDndListId(e.target.value)}
-              >
-                <option value="">None</option>
-                {dndLists.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.name}
-                  </option>
-                ))}
-              </Select>
-            </div>
-
-            <div>
-              <p className="mb-1.5 text-[13px] font-medium text-ink-muted">Zone quota mode</p>
-              <div className="inline-flex rounded-lg border border-line-strong bg-surface-subtle p-1">
-                {(["PERCENT", "ABSOLUTE"] as const).map((mode) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    onClick={() => setZoneQuotaMode(mode)}
-                    className={
-                      zoneQuotaMode === mode
-                        ? "rounded-md bg-white px-4 py-1.5 text-[13px] font-medium text-brand-800 shadow-soft"
-                        : "rounded-md px-4 py-1.5 text-[13px] font-medium text-ink-muted hover:text-ink"
-                    }
-                  >
-                    {mode === "PERCENT" ? "Percent of daily target" : "Absolute per-zone count"}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {zoneQuotaMode === "PERCENT" && (
-              <Input
-                label="Daily target (total customers per run, across all zones)"
-                type="number"
-                min={1}
-                value={dailyTarget}
-                onChange={(e) => setDailyTarget(e.target.value)}
-                placeholder="e.g. 2000000"
-              />
-            )}
-
-            <div>
-              <div className="mb-1.5 flex items-baseline justify-between">
-                <p className="text-[13px] font-medium text-ink-muted">
-                  Zone allocations {zoneQuotaMode === "PERCENT" ? "(%)" : "(row count)"}
-                </p>
-                {zoneQuotaMode === "PERCENT" && (
-                  <span className={totalAllocation > 100 ? "text-[12px] text-red-600" : "text-[12px] text-ink-faint"}>
-                    {totalAllocation}% allocated
-                  </span>
-                )}
-              </div>
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                {zones.map((z) => (
-                  <Input
-                    key={z.code}
-                    label={z.label}
-                    type="number"
-                    min={0}
-                    value={zoneAllocations[z.code] ?? ""}
-                    onChange={(e) => setZoneAllocations((prev) => ({ ...prev, [z.code]: e.target.value }))}
-                    placeholder="0"
-                  />
-                ))}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-              <Input
-                label="Excluded product codes (comma-separated)"
-                value={productExclusionCodes}
-                onChange={(e) => setProductExclusionCodes(e.target.value)}
-                placeholder="AFYACALL_SUBSCRIBER"
-              />
-              <Input
-                label="Cooldown days"
-                type="number"
-                min={0}
-                value={cooldownDays}
-                onChange={(e) => setCooldownDays(e.target.value)}
-              />
-              <Input
-                label="Cooldown category (optional)"
-                value={cooldownCategory}
-                onChange={(e) => setCooldownCategory(e.target.value)}
-              />
-            </div>
-
-            <ContentEditor
-              channels={Array.from(channels)}
-              template={messageTemplate}
-              setTemplate={setMessageTemplate}
-              channelMessages={channelMessages}
-              setChannelMessages={setChannelMessages}
-              senderId={senderId}
-            />
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-              <Input label="Priority" type="number" value={priority} onChange={(e) => setPriority(e.target.value)} />
-            </div>
-
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <Input
-                label="Sender ID (optional override)"
-                value={senderId}
-                onChange={(e) => setSenderId(e.target.value)}
-                placeholder='e.g. AFYACALL or 15723'
-                hint={senderIdHint}
-              />
-              <div className="flex items-end pb-3">
-                <Checkbox
-                  label="Include staff notifications (send every message to the Staff Directory too, for compliance)"
-                  checked={includeStaffNotifications}
-                  onChange={(e) => setIncludeStaffNotifications(e.target.checked)}
-                />
-              </div>
-            </div>
-
-            <div className="flex justify-end border-t border-line pt-5">
-              <Button type="submit" loading={submitting} icon={<Plus />} data-testid="save-campaign">
-                {editingId ? "Save changes" : "Create Campaign"}
-              </Button>
-            </div>
-          </form>
-        </Card>
+      {all && (
+        <div className="mb-6 grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <StatTile label="Active campaigns" value={counts.total} size="sm" />
+          <StatTile label="Approved" value={counts.approved} tone="success" size="sm" />
+          <StatTile label="Awaiting approval" value={counts.pending} tone={counts.pending ? "warning" : "default"} size="sm" />
+          <StatTile label="Automation authorised" value={counts.automated} tone="accent" size="sm" />
+        </div>
       )}
 
-      <div className="mb-2 flex justify-end">
-        <Checkbox label="Show archived" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} />
-      </div>
-      <Card padded={false}>
-        {!campaigns ? (
-          <div className="p-6 text-[13.5px] text-ink-muted">Loading...</div>
-        ) : campaigns.length === 0 ? (
-          <EmptyState
-            icon={<Megaphone />}
-            title="No campaigns yet"
-            description="Create a campaign to configure its base, exclusions, and zone quotas."
-          />
+      <Card padded={false} className="overflow-hidden">
+        {campaigns.error && !all ? (
+          <ErrorState error={campaigns.error} title="Could not load campaigns" onRetry={campaigns.reload} />
         ) : (
-          <Table>
-            <THead>
-              <TR>
-                <TH>Name</TH>
-                <TH>Channels</TH>
-                <TH>Status</TH>
-                <TH>Approval</TH>
-                <TH>Priority</TH>
-                <TH />
-              </TR>
-            </THead>
-            <TBody>
-              {visibleCampaigns.map((c) => (
-                <TR key={c.id} className={selectedCampaign?.id === c.id ? "bg-brand-50/60" : undefined}>
-                  <TD className="font-medium">{c.name}</TD>
-                  <TD className="text-ink-muted">{c.channels.join(", ")}</TD>
-                  <TD>
-                    <Badge>{c.archived_at ? "ARCHIVED" : c.status}</Badge>
-                  </TD>
-                  <TD>
-                    <Badge tone={c.approval_status === "APPROVED" ? "success" : c.approval_status === "REJECTED" ? "danger" : "warning"}>
-                      {c.approval_status ?? "—"}
-                    </Badge>
-                    {c.automation_enabled && <Badge tone="brand" className="ml-1">AUTO</Badge>}
-                  </TD>
-                  <TD>{c.priority}</TD>
-                  <TD>
-                    <Button size="sm" variant="ghost" onClick={() => onSelectCampaign(c)}>
-                      {selectedCampaign?.id === c.id ? "Hide" : "View"}
-                    </Button>
-                  </TD>
-                </TR>
-              ))}
-            </TBody>
-          </Table>
+          <DataTable
+            id="campaigns"
+            data={visible}
+            loading={campaigns.loading && !all}
+            columns={columns}
+            rowKey={(c) => c.id}
+            initialSort={{ id: "id", desc: true }}
+            pageSize={50}
+            searchPlaceholder="Search campaigns…"
+            caption="Campaigns"
+            rowClassName={(c) => (selectedId === c.id ? "bg-accent-soft/50 hover:bg-accent-soft/60" : undefined)}
+            filters={[
+              {
+                id: "approval",
+                label: "Approval",
+                options: [
+                  { value: "APPROVED", label: "Approved" },
+                  { value: "PENDING_APPROVAL", label: "Pending approval" },
+                  { value: "REJECTED", label: "Rejected" },
+                ],
+              },
+              { id: "type", label: "Type", options: CAMPAIGN_TYPES.map((t) => ({ value: t, label: t === "AB" ? "A/B" : humanize(t) })) },
+            ]}
+            toolbar={<Checkbox label="Show archived" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} />}
+            empty={
+              <EmptyState
+                icon={<Megaphone />}
+                title={all && all.length > 0 ? "Only archived campaigns" : "No campaigns yet"}
+                description={
+                  all && all.length > 0
+                    ? "Tick “Show archived” to see them."
+                    : "Use the button at the top of the page to configure a campaign's base, exclusions, quotas and content."
+                }
+              />
+            }
+          />
         )}
       </Card>
 
-      {selectedCampaign && (
-        <CampaignDetailPanel
-          key={selectedCampaign.id}
-          campaignId={selectedCampaign.id}
-          onEdit={startEdit}
-          onChanged={(selectId) => {
-            refreshCampaigns();
-            if (selectId) setSelectedCampaign({ ...selectedCampaign, id: selectId });
-          }}
-        />
-      )}
+      <div ref={detailRef} className="scroll-mt-20">
+        {selectedId != null && (
+          <CampaignDetailPanel
+            key={selectedId}
+            campaignId={selectedId}
+            onClose={() => setSelectedId(null)}
+            onEdit={(c) => {
+              setEditing(c);
+              setFormOpen(true);
+            }}
+            onChanged={(selectId) => {
+              campaigns.reload();
+              if (selectId) setSelectedId(selectId);
+            }}
+          />
+        )}
+      </div>
+
+      <CampaignForm
+        open={formOpen}
+        editing={editing}
+        onClose={() => setFormOpen(false)}
+        onSaved={(saved) => {
+          setFormOpen(false);
+          campaigns.reload();
+          setSelectedId(null);
+          requestAnimationFrame(() => setSelectedId(saved.id));
+        }}
+      />
     </>
   );
 }
