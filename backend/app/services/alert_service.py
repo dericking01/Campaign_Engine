@@ -44,6 +44,12 @@ FAILURE_RATE_MIN_ATTEMPTS = 200
 FAILURE_RATE_THRESHOLD = 0.20
 GATEWAY_MIN_ATTEMPTS = 20
 DB_SIZE_WARN_GB = 200.0
+AMBIGUOUS_RATE_THRESHOLD = 0.02
+# attempted_at is written when the gateway answers: a request started just
+# before 18:30 may be recorded shortly after it.
+OUTSIDE_HOURS_GRACE_S = 60
+# Immediate (no persistence): critical safety violations.
+SAFETY_KEYS = ("tps_ceiling_violation", "dispatch_outside_campaign_hours")
 
 
 def _conditions(db: Session) -> dict[str, tuple[str, str, dict]]:
@@ -52,8 +58,12 @@ def _conditions(db: Session) -> dict[str, tuple[str, str, dict]]:
     from app.observability.snapshot import HEARTBEAT_STALE_S, workers
     from app.services.settings_service import get_setting
 
+    from app.services import campaign_hours
+
     out: dict[str, tuple[str, str, dict]] = {}
     dispatch_on = bool(get_setting(db, "dispatch_enabled", False))
+    hours_open = campaign_hours.is_open(db)
+    dispatching = dispatch_on and hours_open  # otherwise idle/held queues are expected
 
     # Workers (heartbeats in Redis). Redis unreachable is itself an alert.
     try:
@@ -71,7 +81,7 @@ def _conditions(db: Session) -> dict[str, tuple[str, str, dict]]:
         gauges = {}
 
     # Stalled campaigns: RUNNING with pending messages but no attempt for STALL_S.
-    if dispatch_on:
+    if dispatching:
         for r in db.execute(text("""
             SELECT r.id, c.name FROM campaign.campaign_runs r JOIN campaign.campaigns c ON c.id = r.campaign_id
             WHERE r.status = 'RUNNING' AND r.started_at < now() - make_interval(secs => :s)
@@ -107,9 +117,53 @@ def _conditions(db: Session) -> dict[str, tuple[str, str, dict]]:
     if f["n"] >= FAILURE_RATE_MIN_ATTEMPTS and f["bad"] / f["n"] > FAILURE_RATE_THRESHOLD:
         out["failure_rate_abnormal"] = ("WARNING", f"Abnormal failure rate {100 * f['bad'] / f['n']:.1f}% of "
                                         f"{f['n']} submissions in 15 min", dict(f))
+    a = db.execute(text("""
+        SELECT count(*) AS n, count(*) FILTER (WHERE outcome = 'AMBIGUOUS') AS ambiguous
+        FROM campaign.message_attempts WHERE attempted_at > now() - interval '15 minutes'
+    """)).mappings().one()
+    if a["n"] >= FAILURE_RATE_MIN_ATTEMPTS and a["ambiguous"] / a["n"] > AMBIGUOUS_RATE_THRESHOLD:
+        out["ambiguous_rate_abnormal"] = ("CRITICAL", f"Ambiguous (unconfirmed) submissions {a['ambiguous']} of "
+                                          f"{a['n']} in 15 min - held for reconciliation, never auto-retried",
+                                          dict(a))
+
+    # Safety: configured TPS ceilings (global and per channel) over the last 3 minutes.
+    caps = {r.channel: int(r.tps_allocation) for r in db.execute(text(
+        "SELECT channel, tps_allocation FROM campaign.channel_configs"))}
+    peaks = db.execute(text("""
+        SELECT m.channel, date_trunc('second', a.attempted_at) AS s, count(*) AS n
+        FROM campaign.message_attempts a JOIN campaign.messages m ON m.id = a.message_id
+        WHERE a.attempted_at > now() - interval '3 minutes' GROUP BY 1, 2
+    """)).all()
+    per_sec: dict = {}
+    worst: dict[str, int] = {}
+    for p in peaks:
+        per_sec[p.s] = per_sec.get(p.s, 0) + p.n
+        worst[p.channel] = max(worst.get(p.channel, 0), p.n)
+    over = {ch: n for ch, n in worst.items() if ch in caps and n > caps[ch]}
+    gmax = max(per_sec.values(), default=0)
+    if gmax > settings.global_tps_limit:
+        over["GLOBAL"] = gmax
+    if over:
+        out["tps_ceiling_violation"] = ("CRITICAL", f"TPS ceiling exceeded (peak per second {over}; ceilings "
+                                        f"global {settings.global_tps_limit}, {caps})", {"peaks": over})
+
+    # Safety: gateway submissions outside the mandatory campaign hours.
+    oh = db.execute(text("""
+        SELECT count(*) FROM campaign.message_attempts
+        WHERE attempted_at > now() - interval '15 minutes'
+          AND NOT ((attempted_at AT TIME ZONE 'Africa/Dar_es_Salaam')::time >= time '08:00'
+                   AND (attempted_at AT TIME ZONE 'Africa/Dar_es_Salaam')::time
+                       < time '18:30' + make_interval(secs => :g))
+    """), {"g": OUTSIDE_HOURS_GRACE_S}).scalar()
+    if oh:
+        out["dispatch_outside_campaign_hours"] = ("CRITICAL", f"{oh} gateway submissions outside the permitted "
+                                                  "campaign hours 08:00-18:30 EAT in the last 15 min",
+                                                  {"submissions": int(oh)})
 
     # Persistent Kafka lag / outbox backlog (gauges written by the workers).
     for name, gv in gauges.items():
+        if name.startswith("kafka:lag:") and "dispatch" in name and not dispatching:
+            continue  # commands are held in Kafka by design (kill switch / outside campaign hours)
         if name.startswith("kafka:lag:") and gv["age_s"] < 300 and gv["value"] > KAFKA_LAG_THRESHOLD:
             out[f"kafka_lag:{name[10:]}"] = ("WARNING", f"Kafka lag {name[10:]} = {int(gv['value'])}",
                                              {"lag": gv["value"], "_persist": True})
