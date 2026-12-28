@@ -22,6 +22,7 @@ import stg
 
 st = stg.st
 OUT = stg.ROOT / "deploy/staging/fixtures/out/bench/browser"
+THEME_KEY = "lumen-theme"  # frontend/src/lib/theme.tsx
 RESULTS: list[dict] = []
 
 
@@ -60,11 +61,13 @@ def main() -> int:
             boxes.first.wait_for(timeout=15000)
             for i, ch in enumerate(code):
                 boxes.nth(i).fill(ch)
-            if page.url.endswith("/login"):
-                btn = page.locator("button[type=submit]")
+            try:  # the code auto-submits once complete
+                page.wait_for_url(lambda u: "/login" not in u, timeout=5000)
+            except Exception:  # noqa: BLE001
+                btn = page.locator("button[type=submit]:enabled")
                 if btn.count():
                     btn.first.click()
-            page.wait_for_url(lambda u: "/login" not in u, timeout=20000)
+                page.wait_for_url(lambda u: "/login" not in u, timeout=20000)
             return "password + SMS 2FA"
         check("login_with_2fa", login)
 
@@ -130,6 +133,73 @@ def main() -> int:
                 seen[path] = "ok"
             return seen
         check("dnd_imports_reports_audit_pages", other_pages)
+
+        def intelligence_modules():
+            seen = {}
+            for path in ("/templates", "/planner", "/intelligence", "/frequency", "/alerts"):
+                errors: list[str] = []
+                page.on("pageerror", lambda e, errors=errors: errors.append(str(e)))
+                page.goto(f"{st.BASE}{path}")
+                page.wait_for_load_state("networkidle", timeout=20000)
+                body = page.locator("main").inner_text(timeout=15000)
+                assert "not available yet" not in body, f"{path}: module reported unavailable"
+                assert "Something went wrong" not in body, f"{path}: error state"
+                assert not errors, f"{path}: JS error {errors[0][:120]}"
+                shot(f"07{path.replace('/', '_')}")
+                seen[path] = "ok"
+            return seen
+        check("intelligence_modules_render", intelligence_modules)
+
+        def themes_no_flash():
+            out = {}
+            for mode, scheme, want_dark in (("dark", "light", True), ("light", "dark", False),
+                                            ("system", "dark", True), ("system", "light", False)):
+                page.emulate_media(color_scheme=scheme)
+                page.evaluate(f"localStorage.setItem('{THEME_KEY}', '{mode}')")
+                page.goto(f"{st.BASE}/", wait_until="commit")
+                # Applied by the inline head script before first paint (before hydration).
+                page.wait_for_selector("html[data-theme]", state="attached", timeout=10000)
+                dark = page.evaluate("document.documentElement.classList.contains('dark')")
+                assert dark == want_dark, f"{mode}/{scheme}: dark={dark}"
+                out[f"{mode}/{scheme}"] = "dark" if dark else "light"
+            page.emulate_media(color_scheme="light")
+            page.evaluate(f"localStorage.setItem('{THEME_KEY}', 'dark')")
+            page.goto(f"{st.BASE}/intelligence")
+            page.wait_for_load_state("networkidle")
+            shot("08_intelligence_dark")
+            page.evaluate(f"localStorage.setItem('{THEME_KEY}', 'light')")
+            return out
+        check("themes_persist_without_flash", themes_no_flash)
+
+        def command_palette_keyboard():
+            page.goto(f"{st.BASE}/")
+            page.wait_for_load_state("networkidle")
+            page.keyboard.press("Control+k")
+            dialog = page.get_by_role("dialog")
+            expect(dialog).to_be_visible(timeout=5000)
+            page.wait_for_function("document.activeElement && document.activeElement.closest('[role=dialog]')",
+                                   timeout=5000)  # focus moves into the palette
+            page.keyboard.type("planner")
+            page.keyboard.press("Enter")
+            page.wait_for_url(lambda u: "/planner" in u, timeout=10000)
+            return "Ctrl+K, type, Enter -> " + page.url.split("/", 3)[-1]
+        check("command_palette_keyboard", command_palette_keyboard)
+
+        def mobile_layout():
+            m = browser.new_context(viewport={"width": 390, "height": 844}, ignore_https_errors=True,
+                                    storage_state=page.context.storage_state())
+            mp = m.new_page()
+            out = {}
+            for path in ("/", "/campaigns", "/planner", "/intelligence"):
+                mp.goto(f"{st.BASE}{path}")
+                mp.wait_for_load_state("networkidle", timeout=20000)
+                overflow = mp.evaluate("document.documentElement.scrollWidth - window.innerWidth")
+                assert overflow <= 1, f"{path}: horizontal overflow {overflow}px"
+                out[path] = "ok"
+            mp.screenshot(path=str(OUT / "09_mobile_intelligence.png"), full_page=True)
+            m.close()
+            return out
+        check("mobile_no_horizontal_overflow", mobile_layout)
         browser.close()
 
     passed = sum(r["PASS"] for r in RESULTS)
