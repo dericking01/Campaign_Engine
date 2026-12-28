@@ -76,7 +76,9 @@ activates automatically: plans start as DRAFT, and existing campaigns keep their
 strategy keys enter the approval hash only when they differ from their defaults.
 
 1. Pre-flight as in §1, with `alembic current` = `0015`. Take a verified backup.
-2. `docker compose build && docker compose run --rm migrate && docker compose up -d`.
+2. `docker compose build`, then stop the engine's app containers (`docker compose stop backend-api frontend
+   worker-*`; Kafka, Redis and nginx stay up), then `docker compose run --rm migrate && docker compose up -d`.
+   Migrating with the old workers running deadlocks in 0017 (seen on 2026-12-29; it rolled back cleanly).
    * 0016 seeds the frequency ledger: engine contacts from the last 168 h, plus one weight-2 hold per MSISDN
      that still has a legacy cooldown.
    * 0017, 0018 and 0019 create empty tables. 0019 also removes the rc1 system consent DND list if one
