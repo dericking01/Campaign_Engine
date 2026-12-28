@@ -107,3 +107,13 @@ def list_audience_members(
         "limit": limit,
         "offset": offset,
     }
+
+
+@router.get("/attributes", dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))])
+def audience_attributes(db: Session = Depends(get_db)) -> list[dict]:
+    """Attributes the smart-rule builder may use, with their real source and
+    whether data exists. Demographics that are not recorded are listed as
+    unavailable, never inferred."""
+    from app.services import strategy_service as ss
+
+    return ss.attributes(db)

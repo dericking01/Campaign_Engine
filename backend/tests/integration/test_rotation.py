@@ -179,4 +179,5 @@ def test_breakdown_precedence_is_exact_with_overlaps(db):
                          excluded=["AFYACALL_SUBSCRIBER"], category="GENERAL")
     # 6 overlaps cooldown; 7,9 consumed; 8 released = available; 10,11 available
     assert got == {"base_members": 12, "dnd": 3, "already_subscribed": 2, "cooldown": 2,
-                   "rotation_consumed": 2, "available": 3}
+                   "rotation_consumed": 2, "available": 3, "frequency_cap": 0, "not_subscribed": 0,
+                   "lifecycle_not_matched": 0}

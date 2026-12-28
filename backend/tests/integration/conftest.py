@@ -23,7 +23,9 @@ DATA_TABLES = [
     "message_attempts", "messages", "events", "audience_members", "audience_snapshots", "rotation_members",
     "rotation_state", "campaign_runs", "campaign_zone_allocations", "campaigns", "base_members", "base_versions",
     "bases", "dnd_records", "dnd_lists", "cooldown_state", "customer_subscription_state", "subscription_sync_status",
-    "staff_contacts", "audit_logs", "contact_frequency",
+    "staff_contacts", "audit_logs", "contact_frequency", "campaign_variants", "message_template_versions",
+    "message_templates", "plans", "customer_lifecycle", "customer_engagement", "attributed_outcomes", "run_metrics",
+    "src_activations", "src_churn", "src_charges", "src_engagement_daily", "analytics_watermarks",
 ]
 
 

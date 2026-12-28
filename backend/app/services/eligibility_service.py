@@ -45,6 +45,7 @@ settings = get_settings()
 DEFAULT_COOLDOWN_CATEGORY = "GENERAL"
 REASON_DND = "DND"
 REASON_SUBSCRIBED = "ALREADY_SUBSCRIBED"
+REASON_NOT_SUBSCRIBED = "NOT_SUBSCRIBED"  # TARGET_ACTIVE_SUBSCRIBERS: subscription ended
 REASON_COOLDOWN = "COOLDOWN"
 REASON_FREQUENCY = freq.REASON_FREQUENCY
 
@@ -161,6 +162,10 @@ def load_dispatch_candidates(db: Session, campaign_run_id: int, message_ids: lis
                            WHERE sc.msisdn = m.customer_msisdn AND sc.is_active) AS is_staff,
                    EXISTS (SELECT 1 FROM campaign.dnd_records d
                            WHERE d.customer_msisdn = m.customer_msisdn AND d.is_active) AS is_dnd,
+                   c.subscriber_policy = 'TARGET_ACTIVE_SUBSCRIBERS' AS target,
+                   EXISTS (SELECT 1 FROM campaign.customer_subscription_state s
+                           WHERE s.customer_msisdn = m.customer_msisdn AND s.is_subscribed
+                             AND s.product_code = ANY(c.product_exclusion_codes)) AS proj_subscribed,
                    EXISTS (SELECT 1 FROM campaign.customer_subscription_state s
                            WHERE s.customer_msisdn = m.customer_msisdn AND s.is_subscribed
                              AND s.product_code = ANY(c.product_exclusion_codes))
@@ -172,6 +177,11 @@ def load_dispatch_candidates(db: Session, campaign_run_id: int, message_ids: lis
                            JOIN subscription.subscribers b
                              ON b.customer_msisdn = m.customer_msisdn AND b.plan_code LIKE p.plan_code_pattern
                            WHERE p.code = ANY(c.product_exclusion_codes) AND p.is_active)) AS is_subscribed,
+                   (:final_check AND NOT EXISTS (
+                           SELECT 1 FROM campaign.customer_products p
+                           JOIN subscription.subscribers b
+                             ON b.customer_msisdn = m.customer_msisdn AND b.plan_code LIKE p.plan_code_pattern
+                           WHERE p.code = ANY(c.product_exclusion_codes) AND p.is_active)) AS live_unsubscribed,
                    EXISTS (SELECT 1 FROM campaign.cooldown_state cd
                            WHERE cd.customer_msisdn = m.customer_msisdn
                              AND cd.campaign_category = COALESCE(c.cooldown_category, :default_cat)
@@ -192,7 +202,10 @@ def load_dispatch_candidates(db: Session, campaign_run_id: int, message_ids: lis
         if not r.is_staff:
             if r.is_dnd:
                 reason = REASON_DND
-            elif r.is_subscribed:
+            elif r.target and (not r.proj_subscribed or r.live_unsubscribed):
+                # Ending a subscription is never permission for marketing.
+                reason = REASON_NOT_SUBSCRIBED
+            elif not r.target and r.is_subscribed:
                 reason = REASON_SUBSCRIBED
             elif r.in_cooldown:
                 reason = REASON_COOLDOWN
@@ -238,7 +251,12 @@ def suppress_ineligible_created_messages(db: Session, campaign_run_id: int) -> d
     predicates = {
         REASON_DND: """EXISTS (SELECT 1 FROM campaign.dnd_records d
                                WHERE d.customer_msisdn = m.customer_msisdn AND d.is_active)""",
-        REASON_SUBSCRIBED: """EXISTS (SELECT 1 FROM campaign.customer_subscription_state s
+        REASON_SUBSCRIBED: """c.subscriber_policy <> 'TARGET_ACTIVE_SUBSCRIBERS'
+                              AND EXISTS (SELECT 1 FROM campaign.customer_subscription_state s
+                                      WHERE s.customer_msisdn = m.customer_msisdn AND s.is_subscribed
+                                        AND s.product_code = ANY(c.product_exclusion_codes))""",
+        REASON_NOT_SUBSCRIBED: """c.subscriber_policy = 'TARGET_ACTIVE_SUBSCRIBERS'
+                              AND NOT EXISTS (SELECT 1 FROM campaign.customer_subscription_state s
                                       WHERE s.customer_msisdn = m.customer_msisdn AND s.is_subscribed
                                         AND s.product_code = ANY(c.product_exclusion_codes))""",
         REASON_COOLDOWN: """EXISTS (SELECT 1 FROM campaign.cooldown_state cd

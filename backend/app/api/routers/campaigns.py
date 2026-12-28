@@ -31,6 +31,10 @@ class CampaignOut(BaseModel):
     approval_status: str = "PENDING_APPROVAL"
     automation_enabled: bool = False
     archived_at: datetime | None = None
+    campaign_type: str = "GENERAL"
+    intent: str = "ACQUISITION"
+    subscriber_policy: str = "EXCLUDE_SUBSCRIBED"
+    lifecycle_segment: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -57,6 +61,12 @@ class CreateCampaignRequest(BaseModel):
     sender_id: str | None = None
     include_staff_notifications: bool = False
     channel_messages: dict[str, str] | None = None
+    campaign_type: str = "GENERAL"
+    intent: str = "ACQUISITION"
+    subscriber_policy: str = "EXCLUDE_SUBSCRIBED"
+    lifecycle_segment: str | None = None
+    ab_config: dict | None = None
+    series_config: dict | None = None
 
     @field_validator("channels")
     @classmethod
@@ -126,6 +136,8 @@ def create_campaign(
         priority=req.priority,
         sender_id=req.sender_id,
         include_staff_notifications=req.include_staff_notifications,
+        campaign_type=req.campaign_type, intent=req.intent, subscriber_policy=req.subscriber_policy,
+        lifecycle_segment=req.lifecycle_segment, ab_config=req.ab_config, series_config=req.series_config,
     )
     db.add(campaign)
     db.flush()
@@ -156,6 +168,42 @@ def _replace_allocations(db: Session, campaign_id: int, allocations: list[ZoneAl
     db.flush()
 
 
+def _validate_strategy(req) -> None:
+    """Campaign type / business intent / subscriber policy (strategy_service)."""
+    from app.services import strategy_service as ss
+
+    if req.campaign_type not in ss.CAMPAIGN_TYPES:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"campaign_type must be one of {ss.CAMPAIGN_TYPES}")
+    if req.intent not in ss.INTENTS:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"intent must be one of {ss.INTENTS}")
+    if req.subscriber_policy not in ss.SUBSCRIBER_POLICIES:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"subscriber_policy must be one of {ss.SUBSCRIBER_POLICIES}")
+    if req.subscriber_policy == "TARGET_ACTIVE_SUBSCRIBERS":
+        if not req.product_exclusion_codes:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                                "targeting active subscribers needs an explicit product (product codes)")
+        if req.intent == "ACQUISITION":
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "acquisition campaigns exclude existing subscribers")
+    if req.lifecycle_segment is not None:
+        if req.lifecycle_segment not in ss.LIFECYCLE_SEGMENTS:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, f"lifecycle_segment must be one of {ss.LIFECYCLE_SEGMENTS}")
+        if not req.product_exclusion_codes:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "a lifecycle segment is defined per product")
+        needs_target = req.lifecycle_segment != "FORMER"
+        if needs_target != (req.subscriber_policy == "TARGET_ACTIVE_SUBSCRIBERS"):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                                "FORMER customers are reached with EXCLUDE_SUBSCRIBED; NEW/ACTIVE/INACTIVE/"
+                                "RECENTLY_ACTIVATED segments need TARGET_ACTIVE_SUBSCRIBERS")
+    if req.campaign_type == "LIFECYCLE" and req.lifecycle_segment is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "LIFECYCLE campaigns need a lifecycle_segment")
+    if req.campaign_type == "AB":
+        h = float((req.ab_config or {}).get("holdout_pct") or 0)
+        if not 0 <= h <= 50:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "ab_config.holdout_pct must be between 0 and 50")
+    if req.campaign_type == "SERIES" and int((req.series_config or {}).get("step_gap_days") or 0) < 1:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "series_config.step_gap_days must be at least 1")
+
+
 def _validate_config(db: Session, req: "CreateCampaignRequest") -> None:
     from app.campaigns.content import validate_messages, validate_sender_id
 
@@ -165,9 +213,11 @@ def _validate_config(db: Session, req: "CreateCampaignRequest") -> None:
     unknown_ch = set(req.channel_messages or {}) - set(req.channels)
     if unknown_ch:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"content given for channel(s) not selected: {unknown_ch}")
-    _, errors = validate_messages(req.channels, req.message_template, req.channel_messages)
-    if errors:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "; ".join(errors))
+    if req.message_template or req.channel_messages:
+        _, errors = validate_messages(req.channels, req.message_template, req.channel_messages)
+        if errors:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "; ".join(errors))
+    _validate_strategy(req)
     if req.cooldown_days < 0 or req.cooldown_days > 365:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "cooldown_days must be between 0 and 365")
     if req.product_exclusion_codes:
@@ -231,7 +281,7 @@ def _schedule_row(db: Session, campaign_id: int) -> dict | None:
     row = db.execute(text("""
         SELECT id, schedule_type, run_date, weekdays, start_date, end_date, window_start, window_end, timezone,
                prepare_minutes_before, continue_next_window, catch_up_missed, status
-        FROM campaign.schedules WHERE campaign_id = :c AND status IN ('ACTIVE','DISABLED')
+        FROM campaign.schedules WHERE campaign_id = :c AND status IN ('ACTIVE','DISABLED') AND plan_id IS NULL
     """), {"c": campaign_id}).mappings().first()
     return dict(row) if row else None
 
@@ -265,6 +315,9 @@ def campaign_detail(campaign_id: int, db: Session = Depends(get_db)) -> dict:
         "content": content_info, "content_errors": content_errors,
         "schedule": sched, "next_planned_dates": next_planned_dates(sched, 5) if sched else [],
         "schedule_executions": [dict(e) for e in executions],
+        "campaign_type": c.campaign_type, "intent": c.intent, "subscriber_policy": c.subscriber_policy,
+        "lifecycle_segment": c.lifecycle_segment, "ab_config": c.ab_config, "series_config": c.series_config,
+        "variants": _variants(db, c.id),
     }
 
 
@@ -310,7 +363,8 @@ def update_campaign(
     old = campaign_config(db, c)
     for f in ("name", "description", "channels", "base_id", "product_exclusion_codes", "dnd_list_id", "cooldown_days",
               "cooldown_category", "zone_quota_mode", "daily_target", "message_template", "priority", "sender_id",
-              "include_staff_notifications"):
+              "include_staff_notifications", "campaign_type", "intent", "subscriber_policy", "lifecycle_segment",
+              "ab_config", "series_config"):
         setattr(c, f, getattr(req, f))
     c.channel_messages = req.channel_messages or None
     _replace_allocations(db, c.id, req.zone_allocations)
@@ -338,9 +392,17 @@ def duplicate_campaign(
         daily_target=c.daily_target, status="CONFIGURED", owner_id=current_user.id,
         message_template=c.message_template, channel_messages=c.channel_messages, priority=c.priority,
         sender_id=c.sender_id, include_staff_notifications=c.include_staff_notifications,
+        campaign_type=c.campaign_type, intent=c.intent, subscriber_policy=c.subscriber_policy,
+        lifecycle_segment=c.lifecycle_segment, ab_config=c.ab_config, series_config=c.series_config,
     )
     db.add(copy)
     db.flush()
+    db.execute(text("""
+        INSERT INTO campaign.campaign_variants (campaign_id, variant_key, channel, template_version_id, body, variables,
+            priority, weight, is_fallback, is_control, series_step, rule)
+        SELECT :new, variant_key, channel, template_version_id, body, variables, priority, weight, is_fallback,
+               is_control, series_step, rule FROM campaign.campaign_variants WHERE campaign_id = :old
+    """), {"new": copy.id, "old": c.id})
     db.execute(text("""
         INSERT INTO campaign.campaign_zone_allocations (campaign_id, zone_code, allocation_value)
         SELECT :new, zone_code, allocation_value FROM campaign.campaign_zone_allocations WHERE campaign_id = :old
@@ -404,9 +466,7 @@ def approve_campaign(campaign_id: int, req: ApprovalRequest, db: Session = Depen
         raise HTTPException(status.HTTP_409_CONFLICT, "campaign is archived")
     if get_settings().approval_require_second_person and c.owner_id == current_user.id:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "the campaign owner cannot approve their own campaign")
-    _, errors = validate_messages(c.channels, c.message_template, c.channel_messages)
-    if errors:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "; ".join(errors))
+    _assert_content_ready(db, c, validate_messages)
     if req.automation_enabled and _schedule_row(db, c.id) is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "configure a schedule before authorising automation")
     st = approval_state(db, c)
@@ -421,6 +481,97 @@ def approve_campaign(campaign_id: int, req: ApprovalRequest, db: Session = Depen
                                                     "automation_enabled": req.automation_enabled})
     db.commit()
     return c
+
+
+def _variants(db: Session, campaign_id: int) -> list[dict]:
+    from app.services import strategy_service as ss
+
+    return ss.list_variants(db, campaign_id)
+
+
+def _assert_content_ready(db: Session, c: Campaign, validate_messages) -> None:
+    """Approval needs sendable content: approved template variants (validated
+    for the campaign type), or the campaign's own per-channel text."""
+    from app.services import strategy_service as ss
+
+    variants = ss.list_variants(db, c.id)
+    if variants:
+        try:
+            ss.validate(c, [{**v, "rule": v["rule"]} for v in variants])
+        except ss.StrategyError as exc:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+        unapproved = db.execute(text("""
+            SELECT count(*) FROM campaign.campaign_variants cv
+            JOIN campaign.message_template_versions tv ON tv.id = cv.template_version_id
+            WHERE cv.campaign_id = :c AND tv.approved_at IS NULL"""), {"c": c.id}).scalar()
+        if unapproved:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "every variant must use an approved template version")
+        return
+    if c.campaign_type in ("SMART", "AB", "SERIES"):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{c.campaign_type} campaigns need message variants")
+    _, errors = validate_messages(c.channels, c.message_template, c.channel_messages)
+    if errors:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "; ".join(errors))
+
+
+class VariantIn(BaseModel):
+    key: str
+    channel: str
+    template_id: int | None = None
+    template_version_id: int | None = None
+    priority: int = 100
+    weight: int = 0
+    is_fallback: bool = False
+    is_control: bool = False
+    series_step: int | None = None
+    rule: dict | None = None
+
+
+@router.get("/{campaign_id}/variants", dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))])
+def get_variants(campaign_id: int, db: Session = Depends(get_db)) -> list[dict]:
+    _campaign_or_404(db, campaign_id)
+    return _variants(db, campaign_id)
+
+
+@router.put("/{campaign_id}/variants")
+def put_variants(campaign_id: int, req: list[VariantIn], db: Session = Depends(get_db),
+                 current_user: User = Depends(require_action(Action.CAMPAIGN_CONFIGURE))) -> list[dict]:
+    """Replaces the campaign's variants - a material edit: an approved
+    campaign returns to PENDING_APPROVAL (and any plan containing it is
+    invalidated by its hash)."""
+    from app.services import strategy_service as ss
+    from app.services.campaign_service import active_run_id, campaign_config, invalidate_approval_if_changed
+
+    c = _campaign_or_404(db, campaign_id)
+    if c.archived_at is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "campaign is archived")
+    if active_run_id(db, c.id) is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "a run of this campaign is active - stop or finish it first")
+    old = campaign_config(db, c)
+    try:
+        out = ss.save_variants(db, c, [v.model_dump() for v in req])
+    except ss.StrategyError as exc:
+        db.rollback()
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    reapproval = invalidate_approval_if_changed(db, c)
+    write_audit_log(db, actor_id=current_user.id, action="campaign.variants_update", entity_type="campaign",
+                    entity_id=str(c.id), old_value={"variants": old.get("variants")},
+                    new_value={"variants": campaign_config(db, c).get("variants"), "approval_reset": reapproval})
+    db.commit()
+    return out
+
+
+@router.get("/{campaign_id}/variants/preview", dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))])
+def preview_variants(campaign_id: int, db: Session = Depends(get_db)) -> dict:
+    from app.services import strategy_service as ss
+
+    c = _campaign_or_404(db, campaign_id)
+    try:
+        out = ss.preview(db, c)
+    except ss.StrategyError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    db.rollback()
+    return out
 
 
 @router.post("/{campaign_id}/reject", response_model=CampaignOut)

@@ -167,39 +167,8 @@ def publish_queued_messages(db: Session, campaign_run_id: int) -> int:
     return total
 
 
-def queue_run_messages(db: Session, campaign_run_id: int) -> int:
-    """Materialises messages for a READY/SCHEDULED run, re-checks
-    eligibility (run-start check: DND/subscriber/cooldown -> SUPPRESSED),
-    moves the rest to QUEUED, marks the run RUNNING and publishes the
-    dispatch commands. Safe to re-run (redelivery of run.start_requested)."""
-    run = db.get(CampaignRun, campaign_run_id)
-    if run is None:
-        raise ValueError(f"campaign_run {campaign_run_id} not found")
-    if run.status == "RUNNING":
-        logger.info("dispatch.run_already_running", campaign_run_id=campaign_run_id)
-        published = publish_queued_messages(db, campaign_run_id)
-        check_and_complete_run(db, campaign_run_id, force=True)
-        return published
-    if run.status not in RUNNABLE_STATUSES:
-        logger.info("dispatch.skip_not_runnable", campaign_run_id=campaign_run_id, status=run.status)
-        return 0
-
-    campaign = db.get(Campaign, run.campaign_id)
-    if campaign is None:
-        raise ValueError(f"campaign {run.campaign_id} not found")
-
-    stale = elig.projection_freshness(db, list(campaign.product_exclusion_codes or []))
-    if stale:
-        # Fail closed: leave the run READY (operator syncs, then starts again).
-        db.execute(
-            text("UPDATE campaign.campaign_runs SET status_reason = :r, updated_at = now() WHERE id = :id"),
-            {"id": campaign_run_id, "r": f"start refused: {elig.ProjectionStale(stale)}"[:500]},
-        )
-        db.commit()
-        logger.warning("dispatch.start_refused_projection_stale", campaign_run_id=campaign_run_id, stale=stale)
-        metrics.incr("eligibility:projection_stale_refusals")
-        return 0
-
+def _materialize_messages(db: Session, campaign_run_id: int, campaign) -> None:
+    """Campaign-level content (message_template / channel_messages)."""
     params = {
         "run_id": campaign_run_id,
         "message_body": campaign.message_template,
@@ -242,6 +211,113 @@ def queue_run_messages(db: Session, campaign_run_id: int) -> int:
             """),
             params,
         )
+
+
+def _has_variants(db: Session, campaign_id: int) -> bool:
+    return db.execute(text("SELECT EXISTS (SELECT 1 FROM campaign.campaign_variants WHERE campaign_id = :c)"),
+                      {"c": campaign_id}).scalar()
+
+
+def _series_step(db: Session, run, campaign) -> int | None:
+    if campaign.campaign_type != "SERIES":
+        return None
+    if run.series_step:
+        return run.series_step
+    step = db.execute(text("""SELECT count(*) + 1 FROM campaign.campaign_runs
+                              WHERE campaign_id = :c AND id <> :r AND started_at IS NOT NULL"""),
+                      {"c": campaign.id, "r": run.id}).scalar()
+    run.series_step = step
+    return step
+
+
+def _materialize_variant_messages(db: Session, run, campaign) -> None:
+    """Assigns each eligible audience member its approved variant
+    (strategy_service) and creates one message per channel with that
+    variant's exact body and template version. Members without a variant
+    (A/B holdout; an exhausted series) receive nothing. Per-customer
+    {{zone}} is resolved here (fallback from the template version)."""
+    from app.services import strategy_service as ss
+
+    step = _series_step(db, run, campaign)
+    counts = ss.assign_run_variants(db, campaign, run.id, series_step=step)
+    params = {"run_id": run.id, "channels": campaign.channels, "sender_id_override": campaign.sender_id,
+              "cid": campaign.id}
+    db.execute(
+        text("""
+            INSERT INTO campaign.messages
+                (campaign_run_id, customer_msisdn, channel, status, message_body, sender_id, variant_key,
+                 template_version_id)
+            SELECT :run_id, am.customer_msisdn, cv.channel, 'CREATED',
+                   replace(cv.body, '{{zone}}', COALESCE(NULLIF(am.zone, ''), cv.variables ->> 'zone', '')),
+                   COALESCE(:sender_id_override, cc.sender_id), cv.variant_key, cv.template_version_id
+            FROM campaign.audience_members am
+            JOIN campaign.campaign_variants cv ON cv.campaign_id = :cid AND cv.variant_key = am.variant_key
+                 AND cv.channel = ANY(CAST(:channels AS text[]))
+            JOIN campaign.channel_configs cc ON cc.channel = cv.channel
+            WHERE am.campaign_run_id = :run_id AND am.eligible
+            ON CONFLICT (campaign_run_id, customer_msisdn, channel) DO NOTHING
+        """),
+        params,
+    )
+    if campaign.include_staff_notifications:
+        # Compliance copies: the fallback (else first) variant of each channel.
+        db.execute(
+            text("""
+                INSERT INTO campaign.messages
+                    (campaign_run_id, customer_msisdn, channel, status, message_body, sender_id, variant_key,
+                     template_version_id)
+                SELECT DISTINCT ON (sc.msisdn, cv.channel) :run_id, sc.msisdn, cv.channel, 'CREATED',
+                       replace(cv.body, '{{zone}}', COALESCE(cv.variables ->> 'zone', '')),
+                       COALESCE(:sender_id_override, cc.sender_id), cv.variant_key, cv.template_version_id
+                FROM campaign.staff_contacts sc
+                JOIN campaign.campaign_variants cv ON cv.campaign_id = :cid AND cv.channel = ANY(CAST(:channels AS text[]))
+                JOIN campaign.channel_configs cc ON cc.channel = cv.channel
+                WHERE sc.is_active
+                ORDER BY sc.msisdn, cv.channel, cv.is_fallback DESC, cv.priority, cv.variant_key
+                ON CONFLICT (campaign_run_id, customer_msisdn, channel) DO NOTHING
+            """),
+            params,
+        )
+    logger.info("dispatch.variants_assigned", campaign_run_id=run.id, series_step=step, **counts)
+
+
+def queue_run_messages(db: Session, campaign_run_id: int) -> int:
+    """Materialises messages for a READY/SCHEDULED run, re-checks
+    eligibility (run-start check: DND/subscriber/cooldown -> SUPPRESSED),
+    moves the rest to QUEUED, marks the run RUNNING and publishes the
+    dispatch commands. Safe to re-run (redelivery of run.start_requested)."""
+    run = db.get(CampaignRun, campaign_run_id)
+    if run is None:
+        raise ValueError(f"campaign_run {campaign_run_id} not found")
+    if run.status == "RUNNING":
+        logger.info("dispatch.run_already_running", campaign_run_id=campaign_run_id)
+        published = publish_queued_messages(db, campaign_run_id)
+        check_and_complete_run(db, campaign_run_id, force=True)
+        return published
+    if run.status not in RUNNABLE_STATUSES:
+        logger.info("dispatch.skip_not_runnable", campaign_run_id=campaign_run_id, status=run.status)
+        return 0
+
+    campaign = db.get(Campaign, run.campaign_id)
+    if campaign is None:
+        raise ValueError(f"campaign {run.campaign_id} not found")
+
+    stale = elig.projection_freshness(db, list(campaign.product_exclusion_codes or []))
+    if stale:
+        # Fail closed: leave the run READY (operator syncs, then starts again).
+        db.execute(
+            text("UPDATE campaign.campaign_runs SET status_reason = :r, updated_at = now() WHERE id = :id"),
+            {"id": campaign_run_id, "r": f"start refused: {elig.ProjectionStale(stale)}"[:500]},
+        )
+        db.commit()
+        logger.warning("dispatch.start_refused_projection_stale", campaign_run_id=campaign_run_id, stale=stale)
+        metrics.incr("eligibility:projection_stale_refusals")
+        return 0
+
+    if _has_variants(db, campaign.id):
+        _materialize_variant_messages(db, run, campaign)
+    else:
+        _materialize_messages(db, campaign_run_id, campaign)
 
     suppressed = elig.suppress_ineligible_created_messages(db, campaign_run_id)
 

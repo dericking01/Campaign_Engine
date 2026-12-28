@@ -45,9 +45,10 @@ def campaign_config(db: Session, campaign: Campaign) -> dict:
     sched = db.execute(
         text("""SELECT schedule_type, run_date, weekdays, start_date, end_date, window_start, window_end,
                        timezone, prepare_minutes_before, continue_next_window, catch_up_missed
-                FROM campaign.schedules WHERE campaign_id = :c AND status IN ('ACTIVE','DISABLED')"""),
+                FROM campaign.schedules WHERE campaign_id = :c AND status IN ('ACTIVE','DISABLED')
+                  AND plan_id IS NULL"""),
         {"c": campaign.id}).mappings().first()
-    return {
+    cfg = {
         "channels": sorted(campaign.channels or []), "base_id": campaign.base_id,
         "product_exclusion_codes": sorted(campaign.product_exclusion_codes or []),
         "dnd_list_id": campaign.dnd_list_id, "cooldown_days": campaign.cooldown_days,
@@ -58,6 +59,24 @@ def campaign_config(db: Session, campaign: Campaign) -> dict:
         "allocations": [[a.zone_code, float(a.allocation_value)] for a in allocs],
         "schedule": dict(sched) if sched else None,
     }
+    # Strategy keys join the hash only when used, so campaigns approved
+    # before Campaign Intelligence keep their approval across the upgrade.
+    strategy = {"campaign_type": campaign.campaign_type, "intent": campaign.intent,
+                "subscriber_policy": campaign.subscriber_policy, "lifecycle_segment": campaign.lifecycle_segment,
+                "ab_config": campaign.ab_config, "series_config": campaign.series_config}
+    if strategy != {"campaign_type": "GENERAL", "intent": "ACQUISITION", "subscriber_policy": "EXCLUDE_SUBSCRIBED",
+                    "lifecycle_segment": None, "ab_config": None, "series_config": None}:
+        cfg["strategy"] = strategy
+    variants = strategy_variants(db, campaign.id)
+    if variants:
+        cfg["variants"] = variants
+    return cfg
+
+
+def strategy_variants(db: Session, campaign_id: int) -> list:
+    from app.services.strategy_service import config_snapshot
+
+    return config_snapshot(db, campaign_id)
 
 
 def approval_state(db: Session, campaign: Campaign) -> dict:
@@ -233,6 +252,8 @@ def generate_audience(db: Session, campaign_run_id: int) -> None:
             quota=quota,
             excluded_product_codes=campaign.product_exclusion_codes,
             cooldown_category=campaign.cooldown_category,
+            subscriber_policy=campaign.subscriber_policy or "EXCLUDE_SUBSCRIBED",
+            lifecycle_segment=campaign.lifecycle_segment,
         )
         db.commit()
         zones[zone] = {**result.breakdown, "quota": quota, "selected": result.selected,
@@ -251,11 +272,11 @@ def generate_audience(db: Session, campaign_run_id: int) -> None:
             """),
             {"id": campaign_run_id},
         ).one()
-        keys = ("base_members", "dnd", "already_subscribed", "cooldown", "frequency_cap", "rotation_consumed", "available",
+        keys = ("base_members", "dnd", "already_subscribed", "not_subscribed", "lifecycle_not_matched", "cooldown", "frequency_cap", "rotation_consumed", "available",
                 "quota", "selected", "shortfall")
         breakdown = {
             "definition": "Per zone, each base member is counted once under the first matching rule "
-                          "(DND > ALREADY_SUBSCRIBED > COOLDOWN > FREQUENCY_CAP > ROTATION_CONSUMED); 'available' matched none. "
+                          "(DND > ALREADY_SUBSCRIBED or NOT_SUBSCRIBED > LIFECYCLE_NOT_MATCHED > COOLDOWN > FREQUENCY_CAP > ROTATION_CONSUMED); 'available' matched none. "
                           "Counts are taken before selection; categories do not overlap and sum to base_members.",
             "zones": zones,
             "totals": {k: sum(z.get(k, 0) for z in zones.values()) for k in keys},
