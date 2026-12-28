@@ -2,34 +2,203 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Lumen design tokens. Values are RGB channels (see tailwind.config.ts).
+   Light is the default; `.dark` on <html> switches the whole portal. The
+   class is set before first paint by the inline script in app/layout.tsx. */
 @layer base {
+  :root {
+    color-scheme: light;
+    --canvas: 244 246 245;
+    --surface: 255 255 255;
+    --surface-subtle: 249 250 249;
+    --surface-sunken: 239 242 240;
+    --surface-raised: 255 255 255;
+    --ink: 17 31 29;
+    --ink-muted: 74 90 87;
+    --ink-faint: 101 117 114;
+    --line: 226 231 228;
+    --line-strong: 204 211 207;
+    --accent: 15 63 67;
+    --accent-hover: 10 44 47;
+    --accent-fg: 255 255 255;
+    --accent-soft: 228 240 237;
+    --accent-ink: 16 72 75;
+    --highlight: 170 206 58;
+    --focus: 31 107 107;
+    --shadow: 15 45 48;
+    --success: 74 130 22;
+    --success-soft: 236 245 219;
+    --success-ink: 52 92 16;
+    --warning: 178 106 0;
+    --warning-soft: 253 244 220;
+    --warning-ink: 128 72 0;
+    --danger: 196 38 38;
+    --danger-soft: 253 236 236;
+    --danger-ink: 156 26 26;
+    --info: 37 99 168;
+    --info-soft: 231 240 251;
+    --info-ink: 27 76 138;
+    --glow-1: 170 206 58;
+    --glow-2: 31 107 107;
+
+    /* Charts: categorical slots in fixed order (validated reference
+       palette), a single-series hue, chrome. Charts read these vars. */
+    --chart-1: 37 125 224;
+    --chart-2: 244 114 48;
+    --chart-3: 0 184 148;
+    --chart-4: 242 166 0;
+    --chart-5: 238 127 172;
+    --chart-6: 0 138 23;
+    --chart-7: 106 76 226;
+    --chart-8: 236 70 71;
+    --chart-single: 31 107 107;
+    --chart-single-soft: 31 107 107;
+    --chart-grid: 231 234 232;
+    --chart-axis: 194 199 196;
+    --chart-good: 10 172 35;
+    --chart-warning: 251 179 21;
+    --chart-critical: 220 60 61;
+    --chart-neutral: 139 153 151;
+  }
+
+  .dark {
+    color-scheme: dark;
+    --canvas: 8 15 16;
+    --surface: 15 24 25;
+    --surface-subtle: 19 30 31;
+    --surface-sunken: 10 18 19;
+    --surface-raised: 23 35 36;
+    --ink: 231 239 237;
+    --ink-muted: 166 182 179;
+    --ink-faint: 129 147 144;
+    --line: 36 50 51;
+    --line-strong: 53 70 71;
+    --accent: 170 206 58;
+    --accent-hover: 190 222 104;
+    --accent-fg: 9 28 30;
+    --accent-soft: 30 46 34;
+    --accent-ink: 196 226 122;
+    --highlight: 170 206 58;
+    --focus: 170 206 58;
+    --shadow: 0 0 0;
+    --success: 122 200 82;
+    --success-soft: 24 44 27;
+    --success-ink: 164 222 126;
+    --warning: 240 176 60;
+    --warning-soft: 49 37 15;
+    --warning-ink: 246 202 112;
+    --danger: 240 104 104;
+    --danger-soft: 54 22 24;
+    --danger-ink: 250 152 152;
+    --info: 112 170 240;
+    --info-soft: 20 35 57;
+    --info-ink: 152 196 246;
+    --glow-1: 170 206 58;
+    --glow-2: 40 140 140;
+
+    --chart-1: 51 140 237;
+    --chart-2: 231 102 36;
+    --chart-3: 0 168 136;
+    --chart-4: 210 142 5;
+    --chart-5: 226 77 139;
+    --chart-6: 10 172 35;
+    --chart-7: 152 135 239;
+    --chart-8: 235 98 99;
+    --chart-single: 170 206 58;
+    --chart-single-soft: 170 206 58;
+    --chart-grid: 33 45 46;
+    --chart-axis: 64 80 81;
+    --chart-neutral: 110 126 124;
+  }
+
   html {
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
   }
 
   body {
-    @apply bg-surface-subtle text-ink antialiased;
+    @apply bg-canvas text-ink antialiased;
+    background-image:
+      radial-gradient(1100px 520px at 100% -8%, rgb(var(--glow-1) / 0.09), transparent 62%),
+      radial-gradient(900px 480px at -12% -4%, rgb(var(--glow-2) / 0.08), transparent 60%);
+    background-attachment: fixed;
+    background-repeat: no-repeat;
   }
 
   ::selection {
-    @apply bg-lime-200 text-brand-900;
+    background: rgb(var(--highlight) / 0.35);
+  }
+
+  /* Native controls follow the theme (date/time pickers, scrollbars). */
+  input[type="date"],
+  input[type="time"],
+  input[type="datetime-local"] {
+    color-scheme: inherit;
+  }
+
+  [data-tabular] {
+    font-variant-numeric: tabular-nums;
   }
 }
 
 @layer components {
-  /* Custom scrollbar - subtle, matches the light design language rather
-     than the browser default. */
   .scrollbar-thin {
     scrollbar-width: thin;
-    scrollbar-color: theme("colors.line.strong") transparent;
+    scrollbar-color: rgb(var(--line-strong)) transparent;
   }
   .scrollbar-thin::-webkit-scrollbar {
     width: 6px;
     height: 6px;
   }
   .scrollbar-thin::-webkit-scrollbar-thumb {
-    background-color: theme("colors.line.strong");
+    background-color: rgb(var(--line-strong));
     border-radius: 999px;
+  }
+
+  /* One focus treatment everywhere: a visible 2px ring offset from the
+     element, accent-coloured in both themes. */
+  .focus-ring {
+    @apply focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:ring-offset-2 focus-visible:ring-offset-surface;
+  }
+
+  /* Frosted surface for sticky chrome only (top bar, palette). The fill
+     stays mostly opaque so text over it keeps AA contrast. */
+  .glass {
+    background-color: rgb(var(--surface) / 0.78);
+    -webkit-backdrop-filter: blur(14px) saturate(1.4);
+    backdrop-filter: blur(14px) saturate(1.4);
+  }
+
+  .skeleton {
+    background-color: rgb(var(--surface-sunken));
+    background-image: linear-gradient(
+      90deg,
+      rgb(var(--surface-sunken)) 0px,
+      rgb(var(--line) / 0.9) 120px,
+      rgb(var(--surface-sunken)) 240px
+    );
+    background-size: 800px 100%;
+    @apply animate-shimmer rounded-md;
+  }
+
+  .eyebrow {
+    @apply text-[11px] font-semibold uppercase tracking-[0.12em] text-ink-faint;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (forced-colors: active) {
+  .focus-ring:focus-visible {
+    outline: 2px solid CanvasText;
   }
 }
