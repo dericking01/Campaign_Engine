@@ -85,6 +85,15 @@ class ConsumerWatchdog:
         if not assigned:
             return None
         positions = {(tp.topic, tp.partition): tp.offset for tp in self.consumer.position(assigned)}
+        # No fetch position yet (nothing received on that partition since this
+        # process started): the group's committed offset is where it stands.
+        unknown = [tp for tp in assigned if positions.get((tp.topic, tp.partition), OFFSET_INVALID) < 0]
+        if unknown:
+            try:
+                for tp in self.consumer.committed(unknown, timeout=5):
+                    positions[(tp.topic, tp.partition)] = tp.offset
+            except Exception:  # noqa: BLE001 - broker unreachable: judge on the next check
+                return None
         lag = 0
         for tp in assigned:
             k = (tp.topic, tp.partition)
@@ -102,8 +111,8 @@ class ConsumerWatchdog:
                 return f"position {pos} beyond end {high} of {tp.topic}[{tp.partition}]: stale state from a lost topic"
             if pos >= 0:
                 lag += max(0, high - pos)
-            elif high > low:
-                lag += high - low
+            # neither a position nor a committed offset: no measurable lag (an
+            # idle consumer must never look stalled because of old history)
         now = time.monotonic()
         if lag <= 0 or paused:
             self._lag_since = None

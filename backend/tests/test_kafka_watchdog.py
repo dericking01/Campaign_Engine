@@ -18,6 +18,10 @@ class FakeConsumer:
     def get_watermark_offsets(self, tp, timeout, cached):
         return 0, self.highs[tp.partition]
 
+    def committed(self, tps, timeout):
+        c = getattr(self, "commits", {})
+        return [SimpleNamespace(topic="t", partition=tp.partition, offset=c.get(tp.partition, -1001)) for tp in tps]
+
 
 class FakeRedis:
     def __init__(self):
@@ -74,3 +78,20 @@ def test_restart_budget_bounds_loops(monkeypatch):
     w = _wd(FakeConsumer({0: 5000}, {0: 1}))
     reasons = [w.check() for _ in range(5)]
     assert sum(r is not None for r in reasons) == wd.RESTART_BUDGET
+
+
+def test_idle_consumer_without_fetch_position_is_not_stalled():
+    """Production false positive (2026-12-28): partitions with history but
+    nothing received since start have OFFSET_INVALID positions; the whole
+    history used to count as lag and idle workers were restarted."""
+    c = FakeConsumer({0: -1001, 1: -1001}, {0: 500, 1: 80})
+    c.commits = {0: 500}  # partition 1: never committed by this group
+    w = _wd(c, stall_seconds=0)
+    assert w.diagnose() is None and w.diagnose() is None
+
+
+def test_committed_offset_behind_end_still_detects_a_stall():
+    c = FakeConsumer({0: -1001}, {0: 500})
+    c.commits = {0: 400}
+    w = _wd(c, stall_seconds=0)
+    assert w.diagnose() and "lag 100" in w.diagnose()
