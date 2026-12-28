@@ -4,8 +4,10 @@ Reads only campaign-owned projections (run_metrics, attributed_outcomes,
 src_*, analytics_watermarks) - never the external source tables.
 
 Definitions (also returned with every metric):
-* contacted   - distinct customers with at least one message the gateway
-                accepted (SENT) in the period's runs. Acceptance is not
+* contacted   - customer contacts: per run, the distinct customers with a
+                message the gateway accepted (SENT), summed over the
+                period's runs (a customer reached by two runs counts twice;
+                at most 2 per 7 days by the frequency cap). Acceptance is not
                 handset delivery: operator delivery reports are not collected.
 * accepted rate - SENT / (SENT + DEAD + FAILED_UNCONFIRMED) messages.
 * attributed  - deterministic last confirmed touch: an outcome (activation,
@@ -43,22 +45,23 @@ _SOURCES = {
 }
 DEFS = {
     "runs": "Campaign runs dated in the period.",
-    "eligible": "Customers selected for the period's runs after every exclusion.",
-    "contacted": "Distinct customers with a message accepted by the gateway (SENT); includes compliance copies.",
+    "eligible": "Customers selected per run after every exclusion, summed over the period's runs.",
+    "contacted": "Customer contacts: per run, distinct customers with a message accepted by the gateway (SENT), "
+                 "summed over runs (a customer reached by two runs counts twice). Includes compliance copies.",
     "messages_sent": "Messages accepted by the gateway (SENT). Not handset delivery.",
     "accepted_rate": "SENT / (SENT + DEAD + FAILED_UNCONFIRMED) messages.",
     "delivered_rate": "Handset delivery rate.",
     "suppressed": "Messages suppressed before sending (DND, subscription, cooldown, frequency cap, ...).",
     "frequency_excluded": "Customers excluded at audience generation by the 2-per-7-days frequency cap.",
     "activations": "Activations attributed to a campaign contact (last confirmed touch within the window).",
-    "conversion_rate": "Attributed activations / contacted.",
+    "conversion_rate": "Attributed activations / customer contacts.",
     "engaged": "Distinct contacted customers with attributed chat or doctor engagement.",
-    "engagement_rate": "Engaged / contacted.",
+    "engagement_rate": "Engaged customers / customer contacts.",
     "payers": "Distinct customers with an attributed successful charge.",
     "revenue_tzs": "Sum of attributed successful charge amounts (TZS).",
-    "revenue_per_contact": "Attributed revenue / contacted.",
+    "revenue_per_contact": "Attributed revenue / customer contacts.",
     "opt_outs": "Distinct customers with an attributed churn / opt-out.",
-    "opt_out_rate": "Opt-outs / contacted.",
+    "opt_out_rate": "Opt-outs / customer contacts.",
     "sms_cost": "SMS cost.",
     "all_activations": "All successful activations in the period (observed, not attributed).",
 }
@@ -67,7 +70,8 @@ UNAVAILABLE = {
     "sms_cost": "No SMS tariff or cost data exists in any AfyaCall source.",
 }
 LABELS = {
-    "runs": ("Runs", "count"), "eligible": ("Eligible", "count"), "contacted": ("Contacted", "count"),
+    "runs": ("Runs", "count"), "eligible": ("Eligible (per run)", "count"),
+    "contacted": ("Customer contacts", "count"),
     "messages_sent": ("Messages accepted", "count"), "accepted_rate": ("Accepted rate", "pct"),
     "delivered_rate": ("Delivered rate", "pct"), "suppressed": ("Suppressed", "count"),
     "frequency_excluded": ("Frequency-capped", "count"), "activations": ("Attributed activations", "count"),
