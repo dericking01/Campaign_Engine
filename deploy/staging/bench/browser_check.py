@@ -150,6 +150,40 @@ def main() -> int:
             return seen
         check("intelligence_modules_render", intelligence_modules)
 
+        def intelligence_tabs_and_drill():
+            out = {}
+            errors: list[str] = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            for mode in ("light", "dark"):
+                page.evaluate(f"localStorage.setItem('{THEME_KEY}', '{mode}')")
+                for tab, marker in (("overview", "send-definitions"), ("churn", None), ("revenue", "billing-coverage"),
+                                    ("dispatch", "send-definitions"), ("messages", None), ("campaigns", None),
+                                    ("experiments", None)):
+                    page.goto(f"{st.BASE}/intelligence?tab={tab}")
+                    page.wait_for_load_state("networkidle", timeout=20000)
+                    body = page.locator("main").inner_text(timeout=15000)
+                    assert "Something went wrong" not in body, f"{tab}/{mode}: error state"
+                    assert "Delivered rate" not in body and "Delivery rate" not in body, f"{tab}: delivery metric shown"
+                    if marker:
+                        expect(page.get_by_test_id(marker)).to_be_visible(timeout=10000)
+                    if mode == "dark":
+                        shot(f"10_intel_{tab}_dark")
+                    out[f"{tab}/{mode}"] = "ok"
+            page.evaluate(f"localStorage.setItem('{THEME_KEY}', 'light')")
+            page.goto(f"{st.BASE}/intelligence?tab=campaigns")
+            page.wait_for_load_state("networkidle", timeout=20000)
+            rows = page.locator("table tbody tr")
+            if rows.count() and "No campaign activity" not in rows.first.inner_text():
+                rows.first.click()
+                drawer = page.get_by_test_id("intel-campaign-drawer")
+                expect(drawer.get_by_test_id("intel-campaign-facts")).to_be_visible(timeout=15000)
+                expect(drawer.get_by_text("Subscriber movement")).to_be_visible()
+                shot("10_intel_campaign_drawer")
+                out["drill"] = "ok"
+            assert not errors, f"JS error {errors[0][:120]}"
+            return out
+        check("intelligence_tabs_themes_drill", intelligence_tabs_and_drill)
+
         def themes_no_flash():
             out = {}
             for mode, scheme, want_dark in (("dark", "light", True), ("light", "dark", False),
