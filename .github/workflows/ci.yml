@@ -29,6 +29,13 @@ jobs:
       # older code base are tracked, not blocking.
       - run: ruff check --select F,E9 app tests
       - run: python -m pytest -q tests --ignore=tests/integration
+        env:
+          # unit tests never connect; placeholders only satisfy Settings
+          POSTGRES_HOST: localhost
+          POSTGRES_DB: ci
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: placeholder
+          JWT_SECRET_KEY: placeholder-unit-tests-only-not-used
       - name: Migration chain is linear
         run: |
           python -c 'from alembic.config import Config; from alembic.script import ScriptDirectory; h = ScriptDirectory.from_config(Config("alembic.ini")).get_heads(); assert len(h) == 1, h; print("alembic head:", h[0])'
