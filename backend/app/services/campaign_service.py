@@ -146,6 +146,19 @@ def _resolve_zone_quotas(campaign: Campaign, allocations: list[CampaignZoneAlloc
     return quotas
 
 
+def scale_quotas(quotas: dict[str, int], target: int) -> dict[str, int]:
+    """A plan entry's daily_target: the campaign's zone split scaled to the
+    target (largest remainder, ties by zone code), summing to exactly it."""
+    total = sum(quotas.values())
+    if total <= 0:
+        return quotas
+    raw = {z: target * q / total for z, q in quotas.items()}
+    out = {z: math.floor(v) for z, v in raw.items()}
+    for z in sorted(raw, key=lambda z: (-(raw[z] - out[z]), z))[: target - sum(out.values())]:
+        out[z] += 1
+    return out
+
+
 def create_run_and_request_audience(db: Session, campaign_id: int, run_date: date, *,
                                     schedule_id: int | None = None, trigger: str = "MANUAL") -> CampaignRun:
     """Creates the campaign_run row and writes the outbox event that
@@ -224,6 +237,11 @@ def generate_audience(db: Session, campaign_run_id: int) -> None:
         db.query(CampaignZoneAllocation).filter(CampaignZoneAllocation.campaign_id == campaign.id).all()
     )
     quotas = _resolve_zone_quotas(campaign, allocations)
+    if run.schedule_id is not None:
+        override = db.execute(text("SELECT daily_target FROM campaign.schedules WHERE id = :s"),
+                              {"s": run.schedule_id}).scalar()
+        if override:
+            quotas = scale_quotas(quotas, int(override))
 
     inactive = {
         r.code

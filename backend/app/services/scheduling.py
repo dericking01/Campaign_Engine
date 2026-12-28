@@ -1,12 +1,14 @@
 """Pure calendar logic for campaign schedules (no I/O - unit tested).
 
-A schedule is ONE_TIME (run_date) or RECURRING (ISO weekdays 1=Mon..7=Sun,
-optional start_date/end_date). Each due date has one execution window
+A schedule is ONE_TIME (run_date), RECURRING (ISO weekdays 1=Mon..7=Sun) or
+MONTHLY (days of month; a day past the month's end falls on its last day),
+the latter two with optional start_date/end_date. Each due date has one execution window
 [window_start, window_end) in the schedule's timezone (default
 Africa/Dar_es_Salaam, UTC+3, no DST)."""
 
 from __future__ import annotations
 
+import calendar
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -29,6 +31,9 @@ def is_due(s, d: date) -> bool:
         return False
     if end and d > end:
         return False
+    if _g(s, "schedule_type") == "MONTHLY":
+        last = calendar.monthrange(d.year, d.month)[1]
+        return d.day in {min(int(x), last) for x in (_g(s, "month_days") or [])}
     return d.isoweekday() in (_g(s, "weekdays") or [])
 
 

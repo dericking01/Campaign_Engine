@@ -73,10 +73,12 @@ def _done(db: Session, sched: dict, d, action: str) -> bool:
 
 def _schedules(db: Session) -> list[dict]:
     return [dict(r) for r in db.execute(text("""
-        SELECT s.id, s.campaign_id, s.schedule_type, s.run_date, s.weekdays, s.start_date, s.end_date,
+        SELECT s.id, s.campaign_id, s.schedule_type, s.run_date, s.weekdays, s.month_days, s.start_date, s.end_date,
                s.window_start, s.window_end, s.timezone, s.prepare_minutes_before, s.continue_next_window,
-               s.catch_up_missed, s.status
-        FROM campaign.schedules s WHERE s.status = 'ACTIVE' ORDER BY s.id
+               s.catch_up_missed, s.status, s.plan_id, s.priority, s.daily_target
+        FROM campaign.schedules s LEFT JOIN campaign.plans p ON p.id = s.plan_id
+        WHERE s.status = 'ACTIVE' AND (s.plan_id IS NULL OR p.status = 'ACTIVE')
+        ORDER BY s.priority, s.id
     """)).mappings()]
 
 
@@ -101,7 +103,7 @@ def pause_closed_windows(db: Session, now: datetime) -> int:
 
     rows = db.execute(text("""
         SELECT r.id, r.run_date, s.id AS schedule_id, s.campaign_id, s.schedule_type, s.run_date AS s_run_date,
-               s.weekdays, s.start_date, s.end_date, s.window_start, s.window_end, s.timezone
+               s.weekdays, s.month_days, s.start_date, s.end_date, s.window_start, s.window_end, s.timezone
         FROM campaign.campaign_runs r JOIN campaign.schedules s ON s.id = r.schedule_id
         WHERE r.status = 'RUNNING' AND r.trigger = 'SCHEDULE'
     """)).mappings().all()
@@ -139,6 +141,23 @@ def pause_outside_campaign_hours(db: Session, now: datetime) -> int:
     return n
 
 
+def _series_block(db: Session, campaign: Campaign, today) -> str | None:
+    """A series sends one step per run, at least step_gap_days apart, and
+    stops after its last step (no burst, no repeat)."""
+    if campaign.campaign_type != "SERIES":
+        return None
+    steps = db.execute(text("SELECT count(DISTINCT variant_key) FROM campaign.campaign_variants "
+                            "WHERE campaign_id = :c"), {"c": campaign.id}).scalar() or 0
+    last = db.execute(text("""SELECT max(run_date) AS d, count(*) AS n FROM campaign.campaign_runs
+                              WHERE campaign_id = :c AND started_at IS NOT NULL"""), {"c": campaign.id}).one()
+    if last.n >= steps:
+        return f"series complete ({steps} steps sent)"
+    gap = int((campaign.series_config or {}).get("step_gap_days") or 1)
+    if last.d is not None and (today - last.d).days < gap:
+        return f"next series step due {last.d + timedelta(days=gap)} (gap {gap} days)"
+    return None
+
+
 def _handle_schedule(db: Session, sched: dict, now: datetime) -> None:
     from app.services import campaign_service as cs
     from app.services import dispatch_service as ds
@@ -163,7 +182,14 @@ def _handle_schedule(db: Session, sched: dict, now: datetime) -> None:
         return
 
     # Authorisation (re-checked every tick: a rejection/edit takes effect at once).
+    # A plan entry is authorised by its plan's approval (bound by hash).
     try:
+        if sched.get("plan_id"):
+            from app.services import plan_service
+
+            ok, why = plan_service.is_executable(db, sched["plan_id"])
+            if not ok:
+                raise cs.CampaignNotRunnable(why)
         if not campaign.automation_enabled:
             raise cs.CampaignNotRunnable("automation not authorised at approval")
         cs.assert_runnable(db, campaign)
@@ -221,6 +247,11 @@ def _handle_schedule(db: Session, sched: dict, now: datetime) -> None:
             record(db, sched, today, "SKIPPED_OVERLAP", active["id"],
                    detail=f"run {active['id']} ({active['status']}) still active")
             db.commit()
+            return
+        series_skip = _series_block(db, campaign, today)
+        if series_skip:
+            if record(db, sched, today, "SKIPPED_SERIES", detail=series_skip):
+                db.commit()
             return
         stale = _sync_products(db, list(campaign.product_exclusion_codes or []))
         if stale:
@@ -290,6 +321,9 @@ def _tick_body(db: Session) -> dict:
             except Exception:  # noqa: BLE001
                 db.rollback()
                 logger.exception("automation.schedule_failed", schedule_id=sched["id"])
+    from app.services import plan_service
+
+    plan_service.complete_finished_plans(db, now.astimezone(cal.tz_of({})).date())
     db.commit()
     return {"now": now.isoformat(), "automation_enabled": enabled, "paused_window_closed": paused,
             "schedules_evaluated": handled}
