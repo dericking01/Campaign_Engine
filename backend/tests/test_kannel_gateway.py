@@ -80,7 +80,10 @@ def test_send_accept_reuses_one_client(mock_client):
     assert kannel.get_client() is client  # persistent pooled client, not one per request
 
 
-def test_send_redacts_errors(mock_client):
+def test_send_redacts_errors(mock_client, monkeypatch):
+    monkeypatch.setattr(kannel.settings, "kannel_username", "unit-user")
+    monkeypatch.setattr(kannel.settings, "kannel_password", "unit-secret-value")
+
     def handler(request):
         raise httpx.ReadTimeout("timed out " + str(request.url), request=request)
 
@@ -88,6 +91,7 @@ def test_send_redacts_errors(mock_client):
     r = kannel.send(to_msisdn="255799000001", text="hi", sender_id="15723")
     assert r.outcome is O.FAILED_UNCONFIRMED and r.detail is D.AMBIGUOUS_TIMEOUT
     assert "255799000001" not in (r.response_body or "")
+    assert "unit-secret-value" not in (r.response_body or "")
     assert "password=" not in (r.response_body or "") or "password=***" in r.response_body
 
 
