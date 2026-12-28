@@ -14,6 +14,7 @@ from app.core.db import engine
 from app.services import dispatch_service as ds
 from app.services import intelligence_service as svc
 
+from .factory import msisdn
 from .test_dispatch_lifecycle import AMBIG, PERM, SENT, outcome, started_run
 
 
@@ -67,7 +68,7 @@ def test_metrics_reconcile_with_messages_and_sources(db, published, src):
     assert m["activations"]["value"] == 2  # two activation events for one customer, each once
     assert m["payers"]["value"] == 2 and m["revenue_tzs"]["value"] == 450
     assert m["conversion_rate"]["value"] == pytest.approx(2 / 4)
-    assert not m["delivered_rate"]["available"] and not m["sms_cost"]["available"]
+    assert "delivered_rate" not in m and not m["sms_cost"]["available"]
     assert m["all_activations"]["value"] == 2
 
     rows = svc.campaigns(db, F())["rows"]
@@ -107,3 +108,62 @@ def test_csv_export_requires_permission(db):
         assert c.get("/api/v1/intelligence/campaigns?format=csv").status_code == 403
     finally:
         app.dependency_overrides.clear()
+
+
+EAT = "(now() AT TIME ZONE 'Africa/Dar_es_Salaam')"
+
+
+def test_send_based_churn_cohort_and_movement(db, published, src):
+    """Attribution starts at the gateway send, needs no reply or delivery
+    report; churn is measured on subscribers at dispatch start only, per
+    product and plan, each source event once; churn never becomes DND."""
+    subs = [msisdn(i) for i in range(4)]
+    db.execute(text("INSERT INTO campaign.customer_subscription_state (customer_msisdn, product_code, is_subscribed, "
+                    "source, synced_at) SELECT m, 'AFYACALL_IVR', true, 'BATCH_SYNC', now() FROM unnest(:ms) m"),
+               {"ms": subs})
+    db.commit()
+    rid = started_run(db, published, n=6)
+    plan = {msisdn(0): SENT, msisdn(1): SENT, msisdn(2): SENT, msisdn(3): PERM, msisdn(4): SENT, msisdn(5): AMBIG}
+    for mid, m in db.execute(text("SELECT id, customer_msisdn FROM campaign.messages WHERE campaign_run_id = :r "
+                                  "ORDER BY id"), {"r": rid}).all():
+        outcome(db, ds.claim_message(db, message_id=mid, campaign_run_id=rid, worker_id="w"), plan[m], rid)
+    db.commit()
+    assert db.execute(text("SELECT count(*) FROM campaign.contact_subscriptions WHERE campaign_run_id = :r"),
+                      {"r": rid}).scalar() == 4
+    src(f"""
+        INSERT INTO subscription.churn_logs (customer_msisdn, churn_type, plan_codes, status, created_at) VALUES
+            (:m0, 'SELF', ARRAY['AC_P01'], 'SUCCESS', {EAT} + interval '1 minute'),   -- cohort, subscribed plan
+            (:m1, 'MNO', ARRAY['AC_P02'], 'SUCCESS', {EAT} + interval '1 minute'),    -- cohort, plan not subscribed
+            (:m4, 'SELF', ARRAY['AC_P01'], 'SUCCESS', {EAT} + interval '1 minute'),   -- not a subscriber at send
+            (:m3, 'SELF', ARRAY['AC_P01'], 'SUCCESS', {EAT} + interval '1 minute'),   -- send failed: no touch
+            (:m5, 'SELF', ARRAY['AC_P01'], 'SUCCESS', {EAT} + interval '1 minute'),   -- unconfirmed: no touch
+            (:m2, 'SELF', ARRAY['AC_P01'], 'SUCCESS', {EAT} - interval '3 days');     -- before the send
+        INSERT INTO subscription.opt_in_logs (msisdn, plan_code, status, created_at) VALUES
+            (:m2, 'AC_P01', 'SUCCESS', now() + interval '2 minutes');                -- reactivation
+    """, {f"m{i}": msisdn(i) for i in range(6)})
+    assert "failed" not in ir.refresh(engine).values()
+    ir.refresh(engine)
+    db.rollback()
+
+    ch = svc.churn(db, F())
+    assert ch["subscribers_contacted"] == 3 and ch["contacted_customers"] == 4
+    assert ch["churned_subscribers"] == 1 and ch["churn_rate"] == pytest.approx(1 / 3)
+    assert [(r["key"], r["churned"]) for r in ch["by_type"]] == [("SELF", 1)]
+    ivr = next(r for r in ch["by_product"] if r["key"] == "AFYACALL_IVR")
+    assert ivr["churned"] == 1 and ivr["subscribers"] == 3
+    assert ch["horizons"][0] == {"days": 1, "churned": 1, "churn_rate": pytest.approx(1 / 3)}
+    assert ch["by_day"][0]["churned"] == 1 and len(ch["by_day"]) == 7
+    assert ch["by_zone"][0]["key"] == "Z1" and ch["by_zone"][0]["subscribers"] == 3
+    assert ch["movement"] == {"activations": 1, "reactivations": 1, "churn_events": 3, "net": -2}
+    attributed = {r.customer_msisdn for r in db.execute(text(
+        "SELECT customer_msisdn FROM campaign.attributed_outcomes WHERE outcome_type = 'CHURN'"))}
+    assert attributed == {msisdn(0), msisdn(1), msisdn(4)}  # failed / unconfirmed sends are not touches
+    assert db.execute(text("SELECT count(*) FROM campaign.dnd_records")).scalar() == 0
+
+    ex = {m["key"]: m for m in svc.overview(db, F())["executive"]}
+    assert ex["unique_recipients"]["value"] == 4 and ex["active_campaigns"]["value"] == 1
+    assert ex["churned_subscribers"]["value"] == 1 and ex["churned_subscribers"]["denominator"] == 3
+    row = svc.campaigns(db, F())["rows"][0]
+    assert row["subscribers_contacted"] == 3 and row["churned_subscribers"] == 1
+    detail = svc.campaign_detail(db, row["campaign_id"], F())
+    assert detail["churn"]["churned_subscribers"] == 1 and detail["campaign"]["messages"]

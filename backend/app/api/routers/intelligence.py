@@ -93,3 +93,17 @@ def experiment(campaign_id: int, format: str | None = None, db: Session = Depend
                user: User = Depends(get_current_user)):
     data = _call(svc.experiment, db, campaign_id)
     return _maybe_csv(format, data["variants"], f"experiment_{campaign_id}", db, user, data)
+
+
+CHURN_GROUPS = ("product", "type", "variant", "template", "zone", "day", "horizon")
+
+
+@router.get("/churn", dependencies=VIEW)
+def churn(group_by: str = "product", f: svc.Filters = Depends(filters), format: str | None = None,
+          db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Post-campaign churn among contacted subscribers; format=csv exports one breakdown."""
+    if group_by not in CHURN_GROUPS:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"group_by must be one of {list(CHURN_GROUPS)}")
+    data = _call(svc.churn, db, f)
+    key = {"day": "by_day", "horizon": "horizons"}.get(group_by, f"by_{group_by}")
+    return _maybe_csv(format, data[key], f"intelligence_churn_{group_by}", db, user, data)
