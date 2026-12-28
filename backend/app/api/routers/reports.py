@@ -239,6 +239,12 @@ def export_campaigns(days: int = Query(30, ge=1, le=400), db: Session = Depends(
     return _csv([[d[k] for k in keys] for d in data], keys, f"campaigns_{days}d.csv")
 
 
+def _hours(db: Session) -> dict:
+    from app.api.routers.system import _campaign_hours_status
+
+    return _campaign_hours_status(db)
+
+
 @router.get("/dashboard/summary", dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))])
 def dashboard_summary(db: Session = Depends(get_db)) -> dict:
     """Everything the portal dashboard shows, from real data, one call."""
@@ -309,6 +315,7 @@ def dashboard_summary(db: Session = Depends(get_db)) -> dict:
         "scheduled": upcoming[:20], "next_execution": upcoming[0] if upcoming else None,
         "throughput": tp, "workers": wk, "projection_freshness": projection(db), "outbox": outbox(db),
         "open_alerts": alerts, "unreconciled_ambiguous_30d": unreconciled,
+        "campaign_hours": _hours(db),
     }
     db.rollback()
     return result

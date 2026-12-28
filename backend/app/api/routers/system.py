@@ -315,7 +315,17 @@ def get_switches(db: Session = Depends(get_db)) -> dict:
         "clock_offset_seconds": get_setting(db, "automation_clock_offset_seconds", 0) if clock_offset_allowed() else 0,
         "projection_max_age_hours": settings.subscription_projection_max_age_hours,
         "tps_safety_margin_pct": settings.dispatch_tps_safety_margin_pct,
+        "campaign_hours": _campaign_hours_status(db),
     }
+
+
+def _campaign_hours_status(db: Session) -> dict:
+    from app.services import campaign_hours
+    from app.services.settings_service import get_setting
+
+    st = campaign_hours.status(db)
+    st["dispatch_available"] = bool(st["open_now"]) and bool(get_setting(db, "dispatch_enabled", False))
+    return st
 
 
 @router.put("/settings/{key}")

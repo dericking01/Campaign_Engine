@@ -419,6 +419,16 @@ export interface AlertItem {
   resolved_at?: string | null;
 }
 
+export interface CampaignHours {
+  timezone: string;
+  opens: string;
+  closes: string;
+  open_now: boolean;
+  dispatch_available: boolean;
+  server_time: string | null;
+  next_change?: string;
+}
+
 export interface DashboardSummary {
   automation_clock: string;
   today: string;
@@ -438,6 +448,7 @@ export interface DashboardSummary {
   outbox: { unpublished: number; oldest_unpublished_age_s: number };
   open_alerts: AlertItem[];
   unreconciled_ambiguous_30d: number;
+  campaign_hours?: CampaignHours;
 }
 
 export interface SystemSettings {
@@ -447,6 +458,7 @@ export interface SystemSettings {
   clock_offset_seconds: number;
   projection_max_age_hours: number;
   tps_safety_margin_pct: number;
+  campaign_hours?: CampaignHours;
 }
 
 export interface ImportProfile {

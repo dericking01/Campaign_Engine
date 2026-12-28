@@ -38,7 +38,7 @@ export function CampaignDetailPanel({
   const [membersRunId, setMembersRunId] = useState<number | null>(null);
   const [members, setMembers] = useState<AudienceMembersPage | null>(null);
   const [sched, setSched] = useState<ScheduleConfig>({
-    schedule_type: "RECURRING", weekdays: [1, 2, 3, 4, 5], window_start: "08:00", window_end: "20:00",
+    schedule_type: "RECURRING", weekdays: [1, 2, 3, 4, 5], window_start: "08:00", window_end: "18:30",
     prepare_minutes_before: 30, continue_next_window: false, catch_up_missed: false, start_date: todayEAT(),
   });
 

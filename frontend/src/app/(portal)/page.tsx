@@ -46,6 +46,14 @@ export default function DashboardPage() {
           <div className="mb-5 flex flex-wrap gap-2" data-testid="switches">
             <Badge tone={d.switches.dispatch_enabled ? "success" : "danger"}><Power className="mr-1 inline h-3 w-3" />Dispatch {d.switches.dispatch_enabled ? "ENABLED" : "DISABLED"}</Badge>
             <Badge tone={d.switches.automation_enabled ? "success" : "neutral"}>Automation {d.switches.automation_enabled ? "ENABLED" : "DISABLED"}</Badge>
+            {d.campaign_hours && (
+              <span data-testid="campaign-hours">
+                <Badge tone={d.campaign_hours.dispatch_available ? "success" : "neutral"}>
+                  Campaign hours {d.campaign_hours.opens}–{d.campaign_hours.closes} EAT · {d.campaign_hours.open_now ? "OPEN" : "CLOSED"}
+                  {d.campaign_hours.dispatch_available ? " · dispatching allowed" : " · no dispatch now"}
+                </Badge>
+              </span>
+            )}
             <span className="text-[12px] text-ink-faint">Scheduler clock {new Date(d.automation_clock).toLocaleString("en-GB", { timeZone: "Africa/Dar_es_Salaam" })} EAT</span>
           </div>
 

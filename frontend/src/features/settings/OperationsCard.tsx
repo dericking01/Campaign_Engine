@@ -54,6 +54,16 @@ export function OperationsCard({ canConfigure }: { canConfigure: boolean }) {
     <Card className="mt-5">
       <CardHeader title="Operations" description={`Environment: ${s.environment} · TPS safety margin ${s.tps_safety_margin_pct}% · projection max age ${s.projection_max_age_hours} h`} />
       {msg && <Alert tone={msg.tone} className="mb-3">{msg.text}</Alert>}
+      {s.campaign_hours && (
+        <Alert tone={s.campaign_hours.open_now ? "info" : "warning"} className="mb-3">
+          <span data-testid="campaign-hours">
+            Mandatory campaign hours: {s.campaign_hours.opens}–{s.campaign_hours.closes} EAT, every day (fixed; campaigns may only use narrower windows).
+            Now {s.campaign_hours.open_now ? "OPEN" : "CLOSED"}
+            {s.campaign_hours.next_change ? ` until ${new Date(s.campaign_hours.next_change).toLocaleString("en-GB", { timeZone: "Africa/Dar_es_Salaam" })} EAT` : ""}.
+            {" "}Customer dispatch is {s.campaign_hours.dispatch_available ? "available now" : "not available now"}.
+          </span>
+        </Alert>
+      )}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         {sw("dispatch_enabled", "Customer dispatch (all gateway submissions)")}
         {sw("automation_enabled", "Automatic scheduling")}
