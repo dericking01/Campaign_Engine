@@ -72,6 +72,7 @@ def main() -> int:
             page.goto(f"{st.BASE}/")
             expect(page.get_by_test_id("kpis")).to_be_visible(timeout=15000)
             expect(page.get_by_test_id("switches")).to_contain_text("Dispatch")
+            expect(page.get_by_test_id("campaign-hours")).to_contain_text("08:00")
             shot("01_dashboard")
             return page.get_by_test_id("switches").inner_text().replace("\n", " ")[:120]
         check("dashboard_real_data", dashboard)
@@ -111,8 +112,9 @@ def main() -> int:
             page.goto(f"{st.BASE}/settings")
             expect(page.get_by_test_id("switch-dispatch_enabled")).to_be_visible(timeout=15000)
             expect(page.get_by_test_id("switch-automation_enabled")).to_be_visible()
+            expect(page.get_by_test_id("campaign-hours")).to_contain_text("18:30")
             shot("05_settings_operations")
-            return page.get_by_test_id("switch-dispatch_enabled").inner_text().replace("\n", " ")
+            return page.get_by_test_id("campaign-hours").inner_text().replace("\n", " ")[:160]
         check("operations_kill_switches", operations)
 
         def other_pages():
