@@ -264,7 +264,14 @@ def suppress_ineligible_created_messages(db: Session, campaign_run_id: int) -> d
                                       AND cd.campaign_category = COALESCE(c.cooldown_category, :default_cat)
                                       AND cd.cooldown_until > now()
                                       AND cd.last_campaign_run_id IS DISTINCT FROM m.campaign_run_id)""",
-        REASON_FREQUENCY: _AT_CAP_M,
+        # Set-based: one pass over the ledger instead of a correlated sum per
+        # message. At run start none of this run's messages is claimed yet, so
+        # ignoring the run's own ledger rows matches _AT_CAP_M; the cap is
+        # enforced atomically again when each message is claimed.
+        REASON_FREQUENCY: f"""m.customer_msisdn IN (
+                SELECT cf.customer_msisdn FROM campaign.contact_frequency cf
+                WHERE {freq.active('cf')} AND cf.campaign_run_id IS DISTINCT FROM :rid
+                GROUP BY cf.customer_msisdn HAVING sum(cf.weight) >= {freq.FREQUENCY_CAP})""",
     }
     for reason, pred in predicates.items():
         n = db.execute(
