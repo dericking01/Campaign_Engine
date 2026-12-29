@@ -126,35 +126,17 @@ _CONSUMED = """EXISTS (SELECT 1 FROM campaign.rotation_members rm
                               OR (rm.zone = :zone AND rm.cycle_number = :cycle AND rm.state <> 'RELEASED')))"""
 
 
-def zone_breakdown(db: Session, *, base_id: int, base_version_id: int, zone: str, cycle: int,
-                   excluded: list[str], category: str, policy: str = "EXCLUDE_SUBSCRIBED",
-                   segment: str | None = None) -> dict:
-    """Non-overlapping counts for the zone's base members: each member is
-    counted once, under the first matching rule in the precedence
-    DND > ALREADY_SUBSCRIBED > COOLDOWN > FREQUENCY_CAP > ROTATION_CONSUMED; 'available' =
-    none matched. Sums to base_members. Under TARGET_ACTIVE_SUBSCRIBERS the
-    subscriber rule is inverted and counted as not_subscribed; a lifecycle
-    segment adds lifecycle_not_matched after it."""
-    target = policy == "TARGET_ACTIVE_SUBSCRIBERS"
-    sub_case = "sub.m IS NULL" if target else "sub.m IS NOT NULL"
+
+def _classified_sql(policy: str, segment: str | None) -> str:
+    """One row per zone member of the base version with ``c``, the first
+    matching exclusion rule (0 = available). Shared by the breakdown and the
+    selection so they can never disagree. Every rule is a hash anti-join
+    against a pre-filtered set: one pass over the zone instead of a
+    correlated index probe per member, which made selecting 1M of a
+    3.6M-member zone take over 40 minutes (production, 2026-12-29)."""
+    sub_case = "sub.m IS NULL" if policy == "TARGET_ACTIVE_SUBSCRIBERS" else "sub.m IS NOT NULL"
     life_case = _lifecycle_rule(segment)
-    row = db.execute(
-        text("""
-            SELECT count(*) AS base_members,
-                   count(*) FILTER (WHERE c = 1) AS dnd,
-                   count(*) FILTER (WHERE c = 2 AND NOT :target) AS already_subscribed,
-                   count(*) FILTER (WHERE c = 2 AND :target) AS not_subscribed,
-                   count(*) FILTER (WHERE c = 6) AS lifecycle_not_matched,
-                   count(*) FILTER (WHERE c = 3) AS cooldown,
-                   count(*) FILTER (WHERE c = 5) AS frequency_cap,
-                   count(*) FILTER (WHERE c = 4) AS rotation_consumed,
-                   count(*) FILTER (WHERE c = 0) AS available
-            FROM (
-                -- Same rules as the selection predicates (_DND/_SUB/_COOL/_CONSUMED),
-                -- written as hash anti-joins: one pass over the zone with a hash
-                -- probe per member instead of up to four correlated index probes
-                -- (minutes on a 4M-member zone -> seconds).
-                SELECT CASE WHEN dnd.m IS NOT NULL THEN 1 WHEN {sub_case} THEN 2
+    return ("""                SELECT bm.customer_msisdn, CASE WHEN dnd.m IS NOT NULL THEN 1 WHEN {sub_case} THEN 2
                             WHEN {life_case} THEN 6 WHEN cd.m IS NOT NULL THEN 3 WHEN fq.m IS NOT NULL THEN 5
                             WHEN rm.m IS NOT NULL THEN 4 ELSE 0 END AS c
                 FROM campaign.base_members bm
@@ -172,10 +154,36 @@ def zone_breakdown(db: Session, *, base_id: int, base_version_id: int, zone: str
                              AND (state = 'RESERVED'
                                   OR (zone = :zone AND cycle_number = :cycle AND state <> 'RELEASED'))) rm
                        ON rm.m = bm.customer_msisdn
-                WHERE bm.base_version_id = :bv AND bm.territory = :zone
+                WHERE bm.base_version_id = :bv AND bm.territory = :zone"""
+            .replace("{at_cap_set}", freq.AT_CAP_SET).replace("{sub_case}", sub_case)
+            .replace("{life_case}", life_case))
+
+
+def zone_breakdown(db: Session, *, base_id: int, base_version_id: int, zone: str, cycle: int,
+                   excluded: list[str], category: str, policy: str = "EXCLUDE_SUBSCRIBED",
+                   segment: str | None = None) -> dict:
+    """Non-overlapping counts for the zone's base members: each member is
+    counted once, under the first matching rule in the precedence
+    DND > ALREADY_SUBSCRIBED > COOLDOWN > FREQUENCY_CAP > ROTATION_CONSUMED; 'available' =
+    none matched. Sums to base_members. Under TARGET_ACTIVE_SUBSCRIBERS the
+    subscriber rule is inverted and counted as not_subscribed; a lifecycle
+    segment adds lifecycle_not_matched after it."""
+    target = policy == "TARGET_ACTIVE_SUBSCRIBERS"
+    row = db.execute(
+        text("""
+            SELECT count(*) AS base_members,
+                   count(*) FILTER (WHERE c = 1) AS dnd,
+                   count(*) FILTER (WHERE c = 2 AND NOT :target) AS already_subscribed,
+                   count(*) FILTER (WHERE c = 2 AND :target) AS not_subscribed,
+                   count(*) FILTER (WHERE c = 6) AS lifecycle_not_matched,
+                   count(*) FILTER (WHERE c = 3) AS cooldown,
+                   count(*) FILTER (WHERE c = 5) AS frequency_cap,
+                   count(*) FILTER (WHERE c = 4) AS rotation_consumed,
+                   count(*) FILTER (WHERE c = 0) AS available
+            FROM (
+                {classified}
             ) x
-        """.replace("{at_cap_set}", freq.AT_CAP_SET).replace("{sub_case}", sub_case)
-           .replace("{life_case}", life_case)),
+        """.replace("{classified}", _classified_sql(policy, segment))),
         {"base_id": base_id, "bv": base_version_id, "zone": zone, "cycle": cycle, "excluded": excluded,
          "category": category, "target": target, **({"segment": segment} if segment else {})},
     ).one()
@@ -190,12 +198,13 @@ def _select_into(db: Session, *, campaign_run_id: int, base_id: int, base_versio
     return db.execute(
         text(f"""
             WITH cand AS (
-                SELECT bm.customer_msisdn FROM campaign.base_members bm
-                WHERE bm.base_version_id = :bv AND bm.territory = :zone
-                  AND NOT {_DND} AND NOT ({_sub_rule(policy)}) AND NOT ({_lifecycle_rule(segment)}) AND NOT {_COOL} AND NOT {_FREQ} AND NOT {_CONSUMED}
+                SELECT x.customer_msisdn FROM (
+{_classified_sql(policy, segment)}
+                ) x
+                WHERE x.c = 0
                   AND NOT EXISTS (SELECT 1 FROM campaign.audience_members am
-                                  WHERE am.campaign_run_id = :run_id AND am.customer_msisdn = bm.customer_msisdn)
-                ORDER BY bm.customer_msisdn
+                                  WHERE am.campaign_run_id = :run_id AND am.customer_msisdn = x.customer_msisdn)
+                ORDER BY x.customer_msisdn
                 LIMIT :quota
             ), reserved AS (
                 INSERT INTO campaign.rotation_members
