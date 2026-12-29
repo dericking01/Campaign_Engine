@@ -117,10 +117,10 @@ export function RunPreparationProgress({ runId, status }: { runId: number; statu
           })}
         </ol>
 
-        {building && p.live_query && (
+        {p.live_query && (
           <p className="text-[12px] text-ink-faint" data-testid="live-query">
             The database is working on this step now ({clock(p.live_query.seconds + drift)} so far
-            {p.live_query.waiting_on ? `, waiting on ${p.live_query.waiting_on}` : ""}). It is one large query over the whole base, so it
+            {p.live_query.waiting_on ? `, waiting on ${p.live_query.waiting_on}` : ""}). It is one large database statement, so it
             reports no percentage until it finishes.
           </p>
         )}

@@ -92,29 +92,36 @@ def end(run_id: int, key: str, **detail) -> None:
 
 # --- read side (API) -------------------------------------------------------
 
-_AUDIENCE_QUERY_MARKERS = (
-    ("INSERT INTO campaign.rotation_members", "select"),
-    ("INSERT INTO campaign.audience_members", "select"),
-    ("FROM campaign.base_members", "breakdown"),
+# pg_stat_activity shows only the first 1024 characters of a statement, so
+# each heavy statement is recognised by how it starts.
+_QUERY_STEPS = (
+    ("SELECT count(*) AS base_members", "breakdown"),
+    ("WITH cand AS", "select"),
+    ("INSERT INTO campaign.audience_snapshots", "snapshot"),
+    ("INSERT INTO campaign.messages", "materialize"),
+    ("UPDATE campaign.messages m", "eligibility"),
+    ("INSERT INTO campaign.contact_subscriptions", "subscriptions"),
+    ("UPDATE campaign.messages SET status = 'QUEUED'", "queue"),
 )
 
 
-def _active_audience_query(db) -> dict | None:
-    """The longest-running audience statement in the database right now,
-    if any (only the audience worker runs these)."""
+def _active_run_query(db) -> dict | None:
+    """The longest-running audience or queueing statement in the database
+    right now, if any (only one audience and one scheduler worker run them)."""
     rows = db.execute(text("""
-        SELECT left(query, 4000) AS q, EXTRACT(EPOCH FROM now() - query_start) AS secs, wait_event_type
+        SELECT ltrim(query, E' \n\t') AS q, EXTRACT(EPOCH FROM now() - query_start) AS secs, wait_event_type
         FROM pg_stat_activity
         WHERE state = 'active' AND pid <> pg_backend_pid() AND datname = current_database()
-          AND (query LIKE '%campaign.base_members%' OR query LIKE '%campaign.rotation_members%')
-        ORDER BY query_start LIMIT 1
-    """)).first()
-    if rows is None:
-        return None
-    for marker, key in _AUDIENCE_QUERY_MARKERS:
-        if marker in rows.q:
-            return {"step": key, "seconds": round(float(rows.secs), 1), "waiting_on": rows.wait_event_type}
-    return {"step": "breakdown", "seconds": round(float(rows.secs), 1), "waiting_on": rows.wait_event_type}
+          AND (query LIKE '%campaign.base_members%' OR query LIKE '%campaign.rotation_members%'
+               OR query LIKE '%campaign.audience_snapshots%' OR query LIKE '%campaign.messages%'
+               OR query LIKE '%campaign.contact_subscriptions%')
+        ORDER BY query_start
+    """)).all()
+    for r in rows:
+        for prefix, key in _QUERY_STEPS:
+            if r.q.startswith(prefix):
+                return {"step": key, "seconds": round(float(r.secs), 1), "waiting_on": r.wait_event_type}
+    return None
 
 
 def _estimate_generation_seconds(db, base_members: int | None) -> dict | None:
@@ -162,7 +169,7 @@ def read(db, run_id: int) -> dict | None:
     total_msgs = sum(counts.values())
     sent_or_done = sum(v for k, v in counts.items() if k not in ("CREATED", "QUEUED", "SUBMITTING", "RETRYING"))
 
-    live = _active_audience_query(db) if status == "AUDIENCE_GENERATING" else None
+    live = _active_run_query(db) if status in ("AUDIENCE_GENERATING", "READY", "SCHEDULED") else None
     steps = []
     for key, label in STEPS:
         rec = recorded.get(key) or {}
@@ -190,9 +197,18 @@ def read(db, run_id: int) -> dict | None:
         elif not live and not any(s["state"] == "active" for s in steps):
             by_key["breakdown"]["state"] = "active"
     elif status in ("READY", "SCHEDULED"):
-        mark_done_before("waiting_start")
-        if by_key["waiting_start"]["state"] == "pending":
-            by_key["waiting_start"]["state"] = "active"
+        if live and live["step"] in ("materialize", "eligibility", "subscriptions", "queue") \
+                and not any(s["state"] == "active" and ORDER[s["key"]] > ORDER["waiting_start"] for s in steps):
+            # Queueing has started (the scheduler worker holds one transaction until RUNNING).
+            mark_done_before(live["step"])
+            for s in steps:
+                if s["state"] == "active" and ORDER[s["key"]] < ORDER[live["step"]]:
+                    s["state"] = "done"
+            by_key[live["step"]].update(state="active", seconds=live["seconds"])
+        else:
+            mark_done_before("waiting_start")
+            if by_key["waiting_start"]["state"] == "pending":
+                by_key["waiting_start"]["state"] = "active"
     elif status in ("RUNNING", "PAUSED", "COMPLETED"):
         mark_done_before("publish" if run["dispatch_published_at"] is None else "sending")
         if run["dispatch_published_at"] is None and by_key["publish"]["state"] == "pending":
