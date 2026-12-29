@@ -175,12 +175,38 @@ def list_channels(db: Session = Depends(get_db)) -> list[ChannelConfig]:
     return db.query(ChannelConfig).order_by(ChannelConfig.channel).all()
 
 
-@router.put("/channels/{channel}/tps", dependencies=[Depends(require_action(Action.SYSTEM_CONFIGURE))])
-def update_channel_tps() -> dict:
-    # Placeholder for Phase 5 (Kafka Execution/Dispatch) - the per-channel TPS
-    # sub-allocation under the global 200 ceiling is designed to be editable
-    # config, not a code change (see docs/decisions.md).
-    return {"detail": "Not implemented yet - Phase 5 (Kafka Execution/Dispatch)."}
+class UpdateChannelTpsRequest(BaseModel):
+    tps_allocation: int
+    reason: str
+
+
+@router.put("/channels/{channel}/tps", response_model=ChannelConfigOut)
+def update_channel_tps(
+    channel: str,
+    req: UpdateChannelTpsRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_action(Action.SYSTEM_CONFIGURE)),
+) -> ChannelConfig:
+    """Sets a channel's own TPS cap (1..GLOBAL_TPS_LIMIT). Lower it when
+    other traffic shares the SMSC; dispatch workers pick it up within
+    LIMITS_REFRESH_SECONDS. The global ceiling still holds every channel
+    combined, so raising one channel never raises the total."""
+    if not 1 <= req.tps_allocation <= settings.global_tps_limit:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            f"tps_allocation must be between 1 and {settings.global_tps_limit}")
+    if len(req.reason.strip()) < 5:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "a reason is required")
+    cfg = db.query(ChannelConfig).filter(ChannelConfig.channel == channel.upper()).first()
+    if cfg is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "unknown channel")
+    old = cfg.tps_allocation
+    cfg.tps_allocation = req.tps_allocation
+    write_audit_log(db, actor_id=current_user.id, action="channel.tps_updated", entity_type="channel_config",
+                    entity_id=cfg.channel, old_value={"tps_allocation": old},
+                    new_value={"tps_allocation": req.tps_allocation}, reason=req.reason.strip())
+    db.commit()
+    db.refresh(cfg)
+    return cfg
 
 
 class UpdateChannelSenderIdRequest(BaseModel):

@@ -80,7 +80,7 @@ export default function SettingsPage() {
               <CardHeader
                 icon={<Zap />}
                 title="Channels & sender IDs"
-                description="Default sender ID per channel (a campaign can still override it) and its share of the global TPS ceiling."
+                description="Default sender ID per channel (a campaign can still override it) and its TPS cap. All channels share one global ceiling (200 TPS, 195 effective): a single channel can use all of it, and together they never exceed it."
               />
             </div>
             <div className="border-t border-line">
@@ -118,7 +118,7 @@ export default function SettingsPage() {
                           <span className="font-mono text-[12.5px]">{c.sender_id}</span>
                         ),
                     },
-                    { id: "tps", header: "TPS", align: "right", accessor: (c) => c.tps_allocation, cell: (c) => <span className="text-ink-muted">{c.tps_allocation} TPS</span> },
+                    { id: "tps", header: "Max TPS", align: "right", accessor: (c) => c.tps_allocation, cell: (c) => <span className="text-ink-muted">{c.tps_allocation} TPS</span> },
                     ...(canConfigure
                       ? [
                           {
