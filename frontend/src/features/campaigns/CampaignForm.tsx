@@ -15,14 +15,19 @@ import {
   type CampaignIntent,
   type CampaignSummary,
   type CampaignType,
+  type Channel,
   type CreateCampaignPayload,
   type LifecycleSegment,
   type SubscriberPolicy,
 } from "@/types";
 import { Alert, Button, Checkbox, Drawer, Input, Section, Segmented, Select, useToast } from "@/components/ui";
 import { ContentEditor } from "./ContentEditor";
+import { TemplateContentPicker } from "./TemplateContentPicker";
 
 const CHANNELS = ["SMS", "IVR", "DOCTOR"] as const;
+/** Campaign types that send one message per channel: content is either an
+ * approved template (saved as the single variant) or free text. */
+const SINGLE_MESSAGE_TYPES: CampaignType[] = ["GENERAL", "LIFECYCLE"];
 
 export const TYPE_HELP: Record<CampaignType, string> = {
   GENERAL: "One message for the whole eligible audience.",
@@ -60,6 +65,8 @@ interface FormState {
   lifecycleSegment: LifecycleSegment | "";
   holdoutPct: string;
   stepGapDays: string;
+  contentSource: "TEMPLATE" | "TEXT";
+  templateByChannel: Record<string, number>;
 }
 
 function initialState(c: CampaignDetail | null): FormState {
@@ -87,6 +94,8 @@ function initialState(c: CampaignDetail | null): FormState {
       lifecycleSegment: "",
       holdoutPct: "10",
       stepGapDays: "3",
+      contentSource: "TEMPLATE",
+      templateByChannel: {},
     };
   return {
     name: c.name,
@@ -111,6 +120,8 @@ function initialState(c: CampaignDetail | null): FormState {
     lifecycleSegment: c.lifecycle_segment ?? "",
     holdoutPct: c.ab_config ? String(c.ab_config.holdout_pct) : "10",
     stepGapDays: c.series_config ? String(c.series_config.step_gap_days) : "3",
+    contentSource: c.message_template || Object.keys(c.channel_messages ?? {}).length ? "TEXT" : "TEMPLATE",
+    templateByChannel: {},
   };
 }
 
@@ -136,6 +147,8 @@ export function CampaignForm({
   const zones = useResource(() => api.zones(), []);
   const dndLists = useResource(() => api.dndLists(), []);
   const channelConfigs = useResource(() => api.channels(), []);
+  const templates = useResource(() => api.templates({ status: "APPROVED" }), []);
+  const savedVariants = useResource(editing ? () => api.campaignVariants(editing.id) : null, [editing?.id]);
 
   useEffect(() => {
     if (open) {
@@ -144,20 +157,36 @@ export function CampaignForm({
     }
   }, [open, editing]);
 
+  // Editing: a single-message campaign whose content is a template variant.
+  useEffect(() => {
+    const vs = savedVariants.data;
+    if (!open || !editing || !vs || vs.length === 0) return;
+    setF((s) => ({
+      ...s,
+      contentSource: "TEMPLATE",
+      templateByChannel: Object.fromEntries(vs.filter((v) => v.template_id).map((v) => [v.channel, v.template_id as number])),
+    }));
+  }, [open, editing, savedVariants.data]);
+
   const set = <K extends keyof FormState>(k: K, v: FormState[K]) => setF((s) => ({ ...s, [k]: v }));
   const channelList = useMemo(() => Array.from(f.channels), [f.channels]);
   const totalAllocation = Object.values(f.zoneAllocations).reduce((sum, v) => sum + (parseFloat(v) || 0), 0);
 
-  const senderIdHint = useMemo(() => {
+  // Sender ID choices: each channel's own default (SMS/IVR 15723, DOCTOR
+  // AFYACALL out of the box), or one configured sender for every channel.
+  const senderDefaultLabel = useMemo(() => {
     const cfg = channelConfigs.data ?? [];
-    const defaults = Array.from(new Set(channelList.map((ch) => cfg.find((c) => c.channel === ch)?.sender_id).filter((v): v is string => !!v)));
-    if (defaults.length === 0) return "Leave blank to use each channel's default sender ID.";
-    if (defaults.length === 1) return `Leave blank to use the default for ${channelList.join("/")}: "${defaults[0]}".`;
-    return `Selected channels have different defaults (${cfg
-      .filter((c) => f.channels.has(c.channel))
-      .map((c) => `${c.channel}="${c.sender_id}"`)
-      .join(", ")}) - leave blank to use each channel's own, or set one value to override all of them.`;
-  }, [channelList, channelConfigs.data, f.channels]);
+    const parts = channelList.flatMap((ch) => {
+      const id = cfg.find((c) => c.channel === ch)?.sender_id;
+      return id ? [`${ch} ${id}`] : [];
+    });
+    return parts.length ? `Channel default (${parts.join(", ")})` : "Channel default";
+  }, [channelList, channelConfigs.data]);
+  const senderOptions = useMemo(() => {
+    const ids = new Set((channelConfigs.data ?? []).map((c) => c.sender_id).filter(Boolean));
+    if (f.senderId) ids.add(f.senderId);
+    return Array.from(ids).sort();
+  }, [channelConfigs.data, f.senderId]);
 
   function toggleChannel(ch: string) {
     const next = new Set(f.channels);
@@ -184,6 +213,13 @@ export function CampaignForm({
     const gap = Number(f.stepGapDays);
     if (f.campaignType === "SERIES" && (!Number.isInteger(gap) || gap < 1)) return setError("Series step gap must be a whole number of days, at least 1.");
     if (f.campaignType === "LIFECYCLE" && !f.lifecycleSegment) return setError("Choose the lifecycle segment this campaign targets.");
+    const singleMessage = SINGLE_MESSAGE_TYPES.includes(f.campaignType);
+    const useTemplates = singleMessage && f.contentSource === "TEMPLATE";
+    const approved = templates.data ?? [];
+    if (useTemplates) {
+      const missing = channelList.filter((ch) => !approved.some((t) => t.id === f.templateByChannel[ch] && t.channel === ch));
+      if (missing.length) return setError(`Choose an approved template for ${missing.join(", ")}.`);
+    }
 
     const payload: CreateCampaignPayload = {
       name: f.name.trim(),
@@ -200,11 +236,11 @@ export function CampaignForm({
       dnd_list_id: f.dndListId ? Number(f.dndListId) : undefined,
       cooldown_days: Number(f.cooldownDays) || 7,
       cooldown_category: f.cooldownCategory.trim() || undefined,
-      message_template: f.messageTemplate.trim() || undefined,
+      message_template: useTemplates ? undefined : f.messageTemplate.trim() || undefined,
       priority: Number(f.priority) || 100,
       sender_id: f.senderId.trim() || undefined,
       include_staff_notifications: f.includeStaffNotifications,
-      channel_messages: Object.fromEntries(Object.entries(f.channelMessages).filter(([ch, v]) => f.channels.has(ch) && v.trim())),
+      channel_messages: useTemplates ? {} : Object.fromEntries(Object.entries(f.channelMessages).filter(([ch, v]) => f.channels.has(ch) && v.trim())),
       campaign_type: f.campaignType,
       intent: f.intent,
       subscriber_policy: f.subscriberPolicy,
@@ -215,6 +251,27 @@ export function CampaignForm({
     setSubmitting(true);
     try {
       const saved = editing ? await api.updateCampaign(editing.id, payload) : await api.createCampaign(payload);
+      try {
+        if (useTemplates) {
+          // The chosen templates become the campaign's single variant "A" (one row per channel).
+          await api.saveCampaignVariants(
+            saved.id,
+            channelList.map((ch) => {
+              const t = approved.find((x) => x.id === f.templateByChannel[ch]) as (typeof approved)[number];
+              return { key: "A", channel: ch as Channel, template_id: t.id, template_version_id: t.current_version.id, priority: 100,
+                       weight: 100, is_fallback: false, is_control: false, series_step: null, rule: null };
+            }),
+          );
+        } else if (singleMessage && editing && (savedVariants.data ?? []).length > 0) {
+          // Switched to free text: drop the template variant so the text is what is sent.
+          await api.saveCampaignVariants(saved.id, []);
+        }
+      } catch (err) {
+        // The campaign itself is saved; report the content step instead of re-creating it.
+        toast.error("Campaign saved, but its template was not attached", errorMessage(err, "Open it and choose the template again."));
+        onSaved(saved);
+        return;
+      }
       toast.success(editing ? "Campaign saved" : "Campaign created", editing ? "A changed configuration needs re-approval before it can run." : "It needs approval before any run starts.");
       onSaved(saved);
     } catch (err) {
@@ -421,26 +478,62 @@ export function CampaignForm({
         </Section>
 
         <Section title="Content">
-          <ContentEditor
-            channels={channelList}
-            template={f.messageTemplate}
-            setTemplate={(v) => set("messageTemplate", v)}
-            channelMessages={f.channelMessages}
-            setChannelMessages={(v) => set("channelMessages", v)}
-            senderId={f.senderId}
-          />
+          {SINGLE_MESSAGE_TYPES.includes(f.campaignType) ? (
+            <div className="space-y-4">
+              <Segmented
+                aria-label="Message source"
+                value={f.contentSource}
+                onChange={(v) => set("contentSource", v)}
+                options={[
+                  { value: "TEMPLATE", label: "Use an approved template" },
+                  { value: "TEXT", label: "Write the message" },
+                ]}
+              />
+              {f.contentSource === "TEMPLATE" ? (
+                <TemplateContentPicker
+                  channels={channelList}
+                  templates={templates.data ?? []}
+                  loading={templates.loading}
+                  onReload={templates.reload}
+                  value={f.templateByChannel}
+                  onChange={(v) => set("templateByChannel", v)}
+                />
+              ) : (
+                <ContentEditor
+                  channels={channelList}
+                  template={f.messageTemplate}
+                  setTemplate={(v) => set("messageTemplate", v)}
+                  channelMessages={f.channelMessages}
+                  setChannelMessages={(v) => set("channelMessages", v)}
+                  senderId={f.senderId}
+                />
+              )}
+            </div>
+          ) : (
+            <p className="text-[12.5px] text-ink-muted">
+              {humanize(f.campaignType)} campaigns send approved templates as variants: {editing ? "set them" : "after creating the campaign, set them"} under{" "}
+              <b>Strategy &amp; variants</b> in the campaign detail.
+            </p>
+          )}
         </Section>
 
         <Section title="Delivery">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Input label="Priority" type="number" value={f.priority} onChange={(e) => set("priority", e.target.value)} hint="Lower numbers are dispatched first." />
-            <Input
-              label="Sender ID (optional override)"
+            <Select
+              label="Sender ID"
               value={f.senderId}
               onChange={(e) => set("senderId", e.target.value)}
-              placeholder="e.g. AFYACALL or 15723"
-              hint={senderIdHint}
-            />
+              hint="The channel default sends each channel with its own sender ID; choosing one sender ID uses it on every selected channel."
+              data-testid="sender-id"
+            >
+              <option value="">{senderDefaultLabel}</option>
+              {senderOptions.map((id) => (
+                <option key={id} value={id}>
+                  {id} (all selected channels)
+                </option>
+              ))}
+            </Select>
           </div>
           <div className="mt-4">
             <Checkbox
