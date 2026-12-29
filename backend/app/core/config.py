@@ -60,10 +60,14 @@ class Settings(BaseSettings):
     # campaign.channel_configs.tps_allocation column (see app.redis.ratelimit).
     # The old SMS/IVR/DOCTOR_TPS_ALLOCATION env vars only seed channel_configs
     # on a brand-new install (app.scripts.bootstrap); they are not read at runtime.
+    # A channel allocation is that channel's own cap, not a reserved share:
+    # every channel draws from the one global per-second budget, so a
+    # single active channel may use the whole ceiling and concurrent
+    # channels together never exceed it.
     global_tps_limit: int = 200
-    seed_sms_tps_allocation: int = 140
-    seed_ivr_tps_allocation: int = 40
-    seed_doctor_tps_allocation: int = 20
+    seed_sms_tps_allocation: int = 200
+    seed_ivr_tps_allocation: int = 200
+    seed_doctor_tps_allocation: int = 200
 
     # --- Dispatch / recovery (Phase 2) ---
     dispatch_concurrency: int = 8  # in-flight gateway requests per dispatch worker process
@@ -78,8 +82,9 @@ class Settings(BaseSettings):
     # send-path jitter that otherwise lets a sliding 1-second window at the
     # gateway exceed the cap by ~3 % (Phase 2 measurement). The configured
     # allocations stay the source of truth; this only lowers the effective
-    # rate. 0 disables. Production value needs owner approval.
-    dispatch_tps_safety_margin_pct: float = 4.0
+    # rate. 0 disables. This is the ONLY headroom margin: 2.5 % of the
+    # 200 TPS ceiling gives the owner-approved effective 195 TPS.
+    dispatch_tps_safety_margin_pct: float = 2.5
     # A SUBMITTING claim older than this is presumed abandoned (worker crash) and
     # resolved to FAILED_UNCONFIRMED - must exceed the worst-case
     # rate-limit wait + connect + read timeout of one attempt by a wide margin.

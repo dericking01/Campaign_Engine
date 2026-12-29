@@ -27,8 +27,12 @@ Limits have ONE authoritative source each (Phase 2, no DB/env conflict):
 channel allocations come from ``campaign.channel_configs.tps_allocation``
 (refreshed every LIMITS_REFRESH_SECONDS); the global ceiling is
 ``settings.global_tps_limit`` (env GLOBAL_TPS_LIMIT, the hard safety
-ceiling). If the channel allocations ever sum above the global ceiling,
-the per-second global cap still holds the combined rate to the ceiling.
+ceiling). A channel allocation is that channel's own cap, not a reserved
+share: all channels draw from the single global per-second budget, so one
+active channel may use the whole effective ceiling while concurrent
+channels together never exceed it. Allocations may therefore sum above the
+global ceiling; each one is capped at it. Production: ceiling 200 with a
+2.5 % margin = 195 TPS effective, globally and per channel.
 
 Keys are built inside the script (per-second counters), which is fine for
 the single Redis instance this system uses (not Redis Cluster-safe).
@@ -128,9 +132,7 @@ def get_limits(force: bool = False) -> Limits:
                 logger.warning("ratelimit.limits_refresh_failed", error=type(exc).__name__)
                 return _limits
             raise RateLimiterUnavailable(f"cannot load channel limits: {type(exc).__name__}") from exc
-        total = sum(channel.values())
-        if total > settings.global_tps_limit:
-            logger.error("ratelimit.allocations_exceed_global", allocations=channel, global_tps=settings.global_tps_limit)
+        channel = {c: min(v, float(settings.global_tps_limit)) for c, v in channel.items()}
         _limits = Limits(channel=channel, global_tps=float(settings.global_tps_limit), loaded_at=time.time())
         return _limits
 
