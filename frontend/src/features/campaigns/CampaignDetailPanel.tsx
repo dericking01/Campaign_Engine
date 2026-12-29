@@ -347,7 +347,20 @@ export function CampaignDetailPanel({
                     The configuration changed after approval. Re-approve before the next run.
                   </Alert>
                 )}
-                {can("campaign:approve") && !archived ? (
+                {c.approval.approved && !c.approval.changed_since_approval ? (
+                  // Approved and unchanged: nothing to decide. The controls come back
+                  // as soon as any change returns the campaign to pending approval.
+                  <div className="flex flex-wrap items-center gap-2" data-testid="approval-current">
+                    <Badge tone="success" dot>
+                      Approved, unchanged since approval
+                    </Badge>
+                    {can("campaign:approve") && !archived && (
+                      <Button size="xs" variant="ghost" icon={<XCircle />} loading={busy === "reject"} onClick={() => reject(c)}>
+                        Withdraw approval
+                      </Button>
+                    )}
+                  </div>
+                ) : can("campaign:approve") && !archived ? (
                   <div className="space-y-4">
                     <Checkbox
                       label="Authorise unattended automatic execution"
