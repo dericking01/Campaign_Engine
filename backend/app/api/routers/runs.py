@@ -53,6 +53,20 @@ def get_run(run_id: int, db: Session = Depends(get_db)) -> CampaignRun:
     return run
 
 
+@router.get("/{run_id}/progress", dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))])
+def get_run_progress(run_id: int, db: Session = Depends(get_db)) -> dict:
+    """Live preparation and sending progress: every step with its state and
+    duration, the audience query running now, and an estimate of the
+    audience build time from earlier large runs."""
+    from app.services import run_progress
+
+    out = run_progress.read(db, run_id)
+    db.rollback()
+    if out is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "campaign run not found")
+    return out
+
+
 @router.post("", response_model=CampaignRunOut, status_code=status.HTTP_201_CREATED)
 def create_run(
     req: CreateRunRequest,

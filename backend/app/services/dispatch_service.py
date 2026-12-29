@@ -47,6 +47,7 @@ from app.models.campaigns import Campaign, CampaignRun
 from app.observability import metrics
 from app.services import eligibility_service as elig
 from app.services import frequency_service as freq
+from app.services import run_progress
 from app.services.audit import write_audit_log
 from app.services.outbox import write_event
 
@@ -158,6 +159,7 @@ def publish_queued_messages(db: Session, campaign_run_id: int) -> int:
         total += len(rows)
         last_id = rows[-1].id
         db.commit()  # end the read snapshot between pages (no long-lived transaction)
+        run_progress.update(campaign_run_id, "publish", published=total)
     db.execute(
         text("UPDATE campaign.campaign_runs SET dispatch_published_at = now() WHERE id = :id"),
         {"id": campaign_run_id},
@@ -331,13 +333,17 @@ def queue_run_messages(db: Session, campaign_run_id: int) -> int:
         metrics.incr("eligibility:projection_stale_refusals")
         return 0
 
+    run_progress.step(campaign_run_id, "materialize")
     if _has_variants(db, campaign.id):
         _materialize_variant_messages(db, run, campaign)
     else:
         _materialize_messages(db, campaign_run_id, campaign)
 
+    run_progress.step(campaign_run_id, "eligibility")
     suppressed = elig.suppress_ineligible_created_messages(db, campaign_run_id)
+    run_progress.step(campaign_run_id, "subscriptions")
     _snapshot_subscriptions(db, campaign_run_id)
+    run_progress.step(campaign_run_id, "queue")
 
     db.execute(
         text("""
@@ -360,7 +366,12 @@ def queue_run_messages(db: Session, campaign_run_id: int) -> int:
         logger.info("dispatch.run_start_suppressed", campaign_run_id=campaign_run_id, **suppressed)
         metrics.incr("dispatch:suppressed_at_start", sum(suppressed.values()))
 
+    queued = db.execute(text("SELECT count(*) FROM campaign.messages WHERE campaign_run_id = :r AND status = 'QUEUED'"),
+                        {"r": campaign_run_id}).scalar()
+    run_progress.step(campaign_run_id, "publish", published=0, total=queued, suppressed=sum(suppressed.values()))
     published = publish_queued_messages(db, campaign_run_id)
+    run_progress.end(campaign_run_id, "publish", published=published, total=queued)
+    run_progress.step(campaign_run_id, "sending")
     logger.info("dispatch.run_queued", campaign_run_id=campaign_run_id, published=published)
     # Zero-eligible / fully-suppressed runs have nothing to dispatch and must
     # still complete (D-8).

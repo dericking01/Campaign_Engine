@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from app.core.logging import get_logger
 from app.models.campaigns import Campaign, CampaignRun, CampaignZoneAllocation
 from app.rotation.engine import rotate_zone, zone_already_processed
+from app.services import run_progress
 
 logger = get_logger(component="campaign_service")
 
@@ -212,6 +213,7 @@ def generate_audience(db: Session, campaign_run_id: int) -> None:
     if campaign is None:
         raise ValueError(f"campaign {run.campaign_id} not found")
 
+    run_progress.step(campaign_run_id, "freshness")
     stale = elig.projection_freshness(db, list(campaign.product_exclusion_codes or []))
     if stale:
         reason = f"audience generation refused: {elig.ProjectionStale(stale)}"
@@ -261,6 +263,7 @@ def generate_audience(db: Session, campaign_run_id: int) -> None:
             logger.info("audience.zone_already_done", campaign_run_id=campaign_run_id, zone=zone)
             continue
         z_started = time.monotonic()
+        run_progress.step(campaign_run_id, "breakdown", zone=zone, quota=quota)
         result = rotate_zone(
             db,
             campaign_run_id=campaign_run_id,
@@ -278,6 +281,7 @@ def generate_audience(db: Session, campaign_run_id: int) -> None:
                        "shortfall": result.shortfall, "cycle": result.cycle_number,
                        "rolled_over": result.rolled_over, "seconds": round(time.monotonic() - z_started, 2)}
 
+    run_progress.step(campaign_run_id, "snapshot")
     snapshot_exists = db.execute(
         text("SELECT 1 FROM campaign.audience_snapshots WHERE campaign_run_id = :id"),
         {"id": campaign_run_id},
@@ -330,6 +334,7 @@ def generate_audience(db: Session, campaign_run_id: int) -> None:
         {"id": campaign_run_id},
     )
     db.commit()
+    run_progress.step(campaign_run_id, "waiting_start")
     elapsed = time.monotonic() - started
     metrics.observe("audience:generation", elapsed)
     logger.info("audience.generated", campaign_run_id=campaign_run_id,

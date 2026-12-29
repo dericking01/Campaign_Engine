@@ -240,6 +240,10 @@ def rotate_zone(
                                excluded=excluded, category=category, **rules)
     common = dict(campaign_run_id=campaign_run_id, base_id=base_id, base_version_id=base_version_id, zone=zone,
                   excluded=excluded, category=category, **rules)
+    from app.services import run_progress
+
+    run_progress.step(campaign_run_id, "select", zone=zone, base_members=breakdown.get("base_members"),
+                      available=breakdown.get("available"))
     selected = _select_into(db, cycle=cycle, quota=quota, **common)
     rolled_over = False
     if selected < quota:
