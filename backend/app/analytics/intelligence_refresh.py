@@ -20,6 +20,8 @@ churn: they are projected for analytics only and never become DND.
 customer.customers.dnd_enabled and customer.blacklists are not read: no
 current AfyaCall service maintains dnd_enabled, and blacklists is a
 subscription block that a self opt-in lifts (not a marketing-consent record).
+Permanent owner rule: DND, blacklist and churn are distinct (AGENTS.md,
+docs/decisions.md D-ACT-1).
 """
 
 from __future__ import annotations
