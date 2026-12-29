@@ -328,8 +328,14 @@ def assign_run_variants(db: Session, campaign, run_id: int, *, series_step: int 
     """Sets audience_members.variant_key for the run's eligible members.
     Caller commits. Returns {variant_key|NONE: count}."""
     expr, params = assignment_expr(db, campaign, series_step=series_step)
-    cte = _attrs_cte("SELECT customer_msisdn, zone FROM campaign.audience_members "
-                     "WHERE campaign_run_id = :run_id AND eligible")
+    members = "SELECT customer_msisdn, zone FROM campaign.audience_members WHERE campaign_run_id = :run_id AND eligible"
+    if campaign.campaign_type == "SMART":
+        cte = _attrs_cte(members)
+    else:
+        # Only SMART rules read customer attributes; GENERAL, LIFECYCLE, SERIES
+        # and A/B assign from the MSISDN alone. Computing the attributes
+        # (correlated lookups per member) took over 6 minutes for 1M members.
+        cte = f"a AS (SELECT customer_msisdn AS msisdn, zone FROM ({members}) mem)"
     db.execute(text(f"""
         WITH {cte}
         UPDATE campaign.audience_members am SET variant_key = x.k
