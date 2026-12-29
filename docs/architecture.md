@@ -650,7 +650,12 @@ Staging-verified; not deployed to production. Evidence and numbers:
 3. **Rate-limit slot** (after the claim, immediately before sending): shared
    Redis GCRA reservation limiter (`app.redis.ratelimit`) with per-second
    caps per channel (`channel_configs.tps_allocation`, the single source of
-   truth) and globally (`GLOBAL_TPS_LIMIT`), Redis server time, no burst. If
+   truth) and globally (`GLOBAL_TPS_LIMIT`), Redis server time, no burst.
+   A channel allocation is that channel's own cap (clamped to the global
+   ceiling), not a reserved share: all channels draw from one global
+   per-second budget, so one active channel can use the whole ceiling and
+   concurrent channels together never exceed it. Production: 200 with a
+   single 2.5 % margin = 195 TPS effective. If
    no slot comes within `DISPATCH_RATELIMIT_MAX_WAIT_SECONDS` or Redis is
    unavailable (**fail closed**), the claim is released back to `QUEUED`. A slot the worker wakes for more than
    `DISPATCH_SLOT_MAX_LATENESS_MS` late is discarded and a new one reserved,
@@ -672,8 +677,9 @@ The dispatch worker consumes batches (200), runs submissions on a bounded
 pool (`DISPATCH_CONCURRENCY`, 8), commits Kafka offsets per partition only
 up to the first unresolved record and rewinds the rest; during backoff all
 partitions are paused so nothing is skipped. One Python process is
-CPU-bound at about 85 TPS; SMS needs 3 replicas for 140 TPS (measured; staging
-`scale: 3`).
+CPU-bound at about 85 TPS; SMS needs 3 replicas (staging `scale: 3`). At the
+195 TPS effective ceiling, 3 replicas sustained 182 TPS at the gateway with
+a peak of 200 in any sliding second (staging, 2026-12-29).
 
 ### Kafka and outbox
 

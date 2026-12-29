@@ -56,7 +56,7 @@ CRITICAL alerts; `select count(*) from campaign.campaign_runs where status in
 | 4 | `campaign_app` is SUPERUSER (owner-accepted exception, still true 2026-12-26) | **exception — keep listed** |
 | 5 | Credential rotation (Kannel shared credential in legacy Git, DB password, JWT secret) — Phase 1 report §6.4 | **pending coordinated approval** |
 | 6 | Dependency exceptions (`.github/security-exceptions.md`: starlette 1.x, Next.js 16, python-jose, ecdsa) | **exceptions — keep listed** |
-| 7 | TPS safety margin 4 % | needs approval |
+| 7 | TPS: ceiling 200, margin 2.5 % = 195 effective, channel caps 200 (shared budget) | approved 2026-12-29 |
 | 8 | Projection max age 2 h (`SUBSCRIPTION_PROJECTION_MAX_AGE_HOURS=2`; code default 48) | needs approval |
 | 9 | 3 `worker-dispatch-sms` replicas in production | needs approval (replica change) |
 | 10 | `TRUSTED_PROXY_CIDRS` set from the deployment network | prepared |

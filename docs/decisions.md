@@ -1779,3 +1779,36 @@ implemented as defaults that the business must confirm before production.
   approved archive target.
 * **D3-9 Dependency advisories needing majors** are explicit exceptions
   (`.github/security-exceptions.md`); CI fails on anything new.
+
+## Production activation (2026-12-29, owner decision)
+
+* **D-ACT-1 DND, blacklist and product churn are three distinct business
+  concepts. Permanent rule; do not reopen.**
+  * DND comes only from the authoritative DND tables and approved DND lists
+    (`campaign.dnd_lists` / `dnd_records`, managed at `/dnd`; the approved
+    list holds 693,408 MSISDNs).
+  * Blacklist entries come only from their own authoritative blacklist
+    sources. The engine does not create blacklist entries.
+  * Product opt-outs (SELF / MNO / AFYACALL cancellations) are normal
+    subscription churn. They are not DND and not blacklist entries. They
+    belong in lifecycle analytics, campaign performance and retention
+    reporting only.
+  * Never convert churn, former subscription status or unrelated customer
+    flags into DND or blacklist entries. `customer.customers.dnd_enabled` is
+    not imported. Its 1,092 true values are not to be loaded as a DND list
+    on the strength of that flag alone.
+  * Keep genuine, verified marketing no-contact preferences and the existing
+    authoritative exclusions.
+  * Guarded by `tests/integration/test_intelligence_refresh.py::
+    test_churn_and_customer_flags_never_become_dnd`.
+* **D-ACT-2 Throughput: effective 195 TPS against the permitted 200.**
+  * `GLOBAL_TPS_LIMIT=200` with a single 2.5 % margin
+    (`DISPATCH_TPS_SAFETY_MARGIN_PCT`) gives 195 TPS. The margin is not
+    stacked with any other margin.
+  * A channel allocation is that channel's own cap, not a reserved share.
+    Every channel draws from one global per-second budget in Redis, so a
+    single active channel may use all 195 TPS and concurrent channels
+    together stay at or below 195. Allocations are clamped to the ceiling.
+  * When other traffic shares the SMSC, lower a channel with
+    `PUT /api/v1/system/channels/{channel}/tps`. The change is audited and
+    applies within 30 s. Rate limiting stays centralised and fail-closed.

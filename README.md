@@ -103,8 +103,10 @@ guard. Results: `../reports/campaign-engine/PHASE_2_PERFORMANCE_BENCHMARK.md`.
 - Health: `GET /api/v1/system/metrics` (TPS, lag, backlog, heartbeats,
   projection freshness); per container
   `python -m app.scripts.worker_health --check`.
-- Dispatch throughput is CPU-bound at ~85 TPS per process: SMS at 140 TPS
-  needs 3 `worker-dispatch-sms` replicas (staging uses `scale: 3`).
+- Dispatch throughput is CPU-bound at ~85 TPS per process: 3
+  `worker-dispatch-sms` replicas sustain about 182 TPS under the 195 TPS
+  effective ceiling (200 permitted, 2.5 % margin). Lower a channel live with
+  `PUT /api/v1/system/channels/{channel}/tps` when the SMSC is shared.
 - `FAILED_UNCONFIRMED` messages are never retried automatically — the gateway
   may have accepted them. Resolve them in the portal (Execution Monitor →
   Reconcile) with evidence; DEAD messages can be retried after an
