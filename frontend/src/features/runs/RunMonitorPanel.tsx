@@ -25,6 +25,7 @@ import { statusColor } from "@/components/charts/palette";
 import { errorMessage, useResource } from "@/lib/hooks";
 import { fmtDuration, fmtNumber, fmtTime } from "@/lib/format";
 import { cn } from "@/lib/cn";
+import { RunPreparationProgress } from "./RunPreparationProgress";
 
 type DeadItem = { id: number; customer_msisdn: string; channel: string; attempt_count: number };
 
@@ -186,6 +187,8 @@ export function RunMonitorPanel({ runId }: { runId: number }) {
         <Badge tone="neutral">{rep.run.trigger === "SCHEDULE" ? "Started by the scheduler" : "Manual run"}</Badge>
         {report.error && <Badge tone="warning">refresh failed — showing last data</Badge>}
       </div>
+
+      <RunPreparationProgress runId={runId} status={rep.run.status} />
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
         {KPI_LABELS.map((k) => (

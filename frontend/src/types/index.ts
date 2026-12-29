@@ -984,3 +984,29 @@ export interface IntelChurn {
   movement: { activations: number; reactivations: number; churn_events: number; net: number };
   definitions: Record<string, string>;
 }
+
+/** GET /campaign-runs/{id}/progress */
+export interface RunProgressStep {
+  key: string;
+  label: string;
+  state: "pending" | "active" | "done";
+  seconds: number | null;
+  pct?: number;
+  detail: Record<string, unknown>;
+}
+
+export interface RunProgress {
+  run_id: number;
+  status: string;
+  status_reason: string | null;
+  base_members: number | null;
+  audience: number | null;
+  messages: number;
+  active_step: string | null;
+  steps: RunProgressStep[];
+  live_query: { step: string; seconds: number; waiting_on: string | null } | null;
+  audience_build_seconds: number | null;
+  audience_build_estimate: { seconds: number; based_on_runs: number } | null;
+  recorded: boolean;
+  updated_at: number;
+}

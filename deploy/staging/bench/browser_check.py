@@ -128,6 +128,9 @@ def main() -> int:
             page.goto(f"{st.BASE}/runs?run={run_id}")
             expect(page.get_by_test_id("run-monitor")).to_be_visible(timeout=15000)
             expect(page.get_by_test_id("kpi-Progress")).to_contain_text("%")
+            steps = page.get_by_test_id("run-progress-steps").locator("li")
+            expect(steps).to_have_count(11, timeout=10000)
+            assert page.locator("[data-testid=run-progress-steps] li[data-state=pending]").count() == 0
             shot("04_execution_monitor")
             return page.get_by_test_id("kpi-Gateway accepted").inner_text()
         check("execution_monitor_report", monitor)

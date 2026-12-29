@@ -116,6 +116,10 @@ const config: Config = {
           "0%": { backgroundPosition: "-400px 0" },
           "100%": { backgroundPosition: "400px 0" },
         },
+        indeterminate: {
+          "0%": { transform: "translateX(-100%)" },
+          "100%": { transform: "translateX(300%)" },
+        },
       },
       animation: {
         "fade-in": "fade-in 0.25s ease-out",
@@ -125,6 +129,7 @@ const config: Config = {
         "sheet-up": "sheet-up 0.3s cubic-bezier(0.16, 1, 0.3, 1)",
         "scale-in": "scale-in 0.18s cubic-bezier(0.16, 1, 0.3, 1)",
         shimmer: "shimmer 1.4s linear infinite",
+        indeterminate: "indeterminate 1.6s ease-in-out infinite",
       },
     },
   },

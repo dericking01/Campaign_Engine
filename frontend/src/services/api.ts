@@ -15,6 +15,7 @@ import type {
   CampaignDetail,
   ImportProfile,
   DashboardSummary,
+  RunProgress,
   RunReport,
   ScheduleConfig,
   ScheduleExecution,
@@ -404,6 +405,7 @@ export const api = {
     apiFetch<CampaignRun>(`/campaign-runs/${runId}/regenerate-audience`, json("POST")),
 
   runReport: (runId: number) => apiFetch<RunReport>(`/reports/runs/${runId}`),
+  runProgress: (runId: number) => apiFetch<RunProgress>(`/campaign-runs/${runId}/progress`),
   runEngagement: (runId: number, days: number) => apiFetch<Record<string, unknown>>(`/reports/runs/${runId}/engagement?days=${days}`),
   campaignsReport: (days = 30) => apiFetch<Record<string, unknown>[]>(`/reports/campaigns?days=${days}`),
   campaignRunsReport: (id: number) => apiFetch<Record<string, unknown>[]>(`/reports/campaigns/${id}/runs`),
