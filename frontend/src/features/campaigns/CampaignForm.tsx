@@ -237,6 +237,7 @@ export function CampaignForm({
       cooldown_days: Number(f.cooldownDays) || 7,
       cooldown_category: f.cooldownCategory.trim() || undefined,
       message_template: useTemplates ? undefined : f.messageTemplate.trim() || undefined,
+      // Not used for sending; kept unchanged so an edit does not alter the approved configuration.
       priority: Number(f.priority) || 100,
       sender_id: f.senderId.trim() || undefined,
       include_staff_notifications: f.includeStaffNotifications,
@@ -519,7 +520,6 @@ export function CampaignForm({
 
         <Section title="Delivery">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <Input label="Priority" type="number" value={f.priority} onChange={(e) => set("priority", e.target.value)} hint="Lower numbers are dispatched first." />
             <Select
               label="Sender ID"
               value={f.senderId}

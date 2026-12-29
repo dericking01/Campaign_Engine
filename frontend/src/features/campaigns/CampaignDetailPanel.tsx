@@ -299,7 +299,6 @@ export function CampaignDetailPanel({
                         .map((a) => `${a.zone_code} ${a.allocation_value}`)
                         .join(", ")}`,
                     ],
-                    ["Priority", String(c.priority)],
                     ["Sender", c.sender_id || "channel default"],
                     ["Staff copies", c.include_staff_notifications ? "yes" : "no"],
                   ]}
