@@ -240,3 +240,15 @@ def test_lifecycle_segment_selects_only_matching_customers(db, published):
     fresh_projection(db)
     rid = _run(db, cid)
     assert set(_msgs(db, rid)) == {members[0]}
+
+
+def test_general_campaign_switches_between_template_and_text(db, published):
+    """The campaign form saves a chosen template as variant A, one row per
+    channel; switching back to free text clears it so the text is sent."""
+    tid = _template(db, "Habari {{zone}}, karibu AfyaCall", {"zone": "mteja"})
+    cid = _campaign(db, {"Z1": [msisdn(2)]}, ctype="GENERAL",
+                    variants=[{"key": "A", "channel": "SMS", "template_id": tid, "priority": 100, "weight": 100}])
+    assert [v["template_id"] for v in ss.list_variants(db, cid)] == [tid]
+    ss.save_variants(db, db.get(Campaign, cid), [])
+    db.commit()
+    assert ss.list_variants(db, cid) == []

@@ -83,6 +83,7 @@ def main() -> int:
         def campaign_form():
             page.goto(f"{st.BASE}/campaigns")
             page.get_by_role("button", name="New Campaign").click()
+            page.get_by_role("radio", name="Write the message").click()
             page.get_by_test_id("message-template").fill("Habari! Afya yako ni muhimu sana kwetu. " * 5)
             seg = page.get_by_test_id("segments-SMS")
             expect(seg).to_contain_text("segments", timeout=10000)
@@ -91,6 +92,23 @@ def main() -> int:
             page.get_by_role("button", name="Cancel").click()
             return txt
         check("campaign_content_segment_counter", campaign_form)
+
+        def campaign_template_and_sender():
+            page.goto(f"{st.BASE}/campaigns")
+            page.get_by_role("button", name="New Campaign").click()
+            expect(page.get_by_test_id("template-picker")).to_be_visible(timeout=10000)
+            expect(page.get_by_test_id("template-select-SMS")).to_be_visible()
+            href = page.get_by_test_id("create-template-link").get_attribute("href")
+            assert href == "/templates?new=1", href
+            sender = page.get_by_test_id("sender-id")
+            expect(sender.locator("option").first).to_contain_text("SMS 15723", timeout=10000)
+            default = sender.locator("option").first.inner_text()
+            assert "SMS 15723" in default, default
+            opts = sender.locator("option").all_inner_texts()
+            shot("02b_campaign_template_sender")
+            page.get_by_role("button", name="Cancel").click()
+            return f"{default}; {len(opts)} sender options"
+        check("campaign_template_picker_and_sender_dropdown", campaign_template_and_sender)
 
         def campaign_detail():
             page.goto(f"{st.BASE}/campaigns")
