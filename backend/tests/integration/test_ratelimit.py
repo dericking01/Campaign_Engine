@@ -89,3 +89,66 @@ def test_limits_come_from_channel_configs(db):
         db.execute(text("UPDATE campaign.channel_configs SET tps_allocation = 140 WHERE channel = 'SMS'"))
         db.commit()
         rl._limits = None
+
+
+def test_one_channel_uses_whole_ceiling_and_channels_share_it():
+    """Owner rule (2026-12-29): one active channel may use the whole
+    effective ceiling; concurrent channels share it and never exceed it."""
+    rl.set_limits_for_tests({"SMS": 50, "IVR": 50, "DOCTOR": 50}, global_tps=50)
+    try:
+        stamps = []
+        for t in hammer("SMS", 4.0, 8, stamps):
+            t.join()
+        alone = per_second(stamps)
+        assert max(alone) <= 50 + 1 and sum(alone) / len(alone) >= 50 * 0.95
+        stamps = []
+        threads = hammer("SMS", 4.0, 6, stamps) + hammer("IVR", 4.0, 4, stamps) + hammer("DOCTOR", 4.0, 3, stamps)
+        for t in threads:
+            t.join()
+        assert max(per_second(stamps)) <= 50 + 1
+    finally:
+        rl._limits = None
+
+
+def test_channel_allocation_is_capped_at_global_ceiling(db):
+    rl._limits = None
+    db.execute(text("UPDATE campaign.channel_configs SET tps_allocation = 10000 WHERE channel = 'SMS'"))
+    db.commit()
+    try:
+        assert rl.get_limits(force=True).channel["SMS"] == rl.settings.global_tps_limit
+    finally:
+        db.execute(text("UPDATE campaign.channel_configs SET tps_allocation = 140 WHERE channel = 'SMS'"))
+        db.commit()
+        rl._limits = None
+
+
+def test_channel_tps_endpoint_validates_and_audits(db):
+    from fastapi.testclient import TestClient
+
+    from app.core.deps import get_current_user
+    from app.main import app
+    from app.models.user import User
+
+    db.execute(text("""INSERT INTO campaign.users (email, password_hash, role) VALUES
+                       ('tps@itest.example', 'x', 'SUPER_ADMIN') ON CONFLICT (email) DO NOTHING"""))
+    db.commit()
+    user = db.query(User).filter(User.email == "tps@itest.example").one()
+    app.dependency_overrides[get_current_user] = lambda: user
+    client = TestClient(app)
+    try:
+        url = "/api/v1/system/channels/sms/tps"
+        top = rl.settings.global_tps_limit
+        assert client.put(url, json={"tps_allocation": top + 1, "reason": "too high"}).status_code == 400
+        assert client.put(url, json={"tps_allocation": 0, "reason": "too low"}).status_code == 400
+        assert client.put(url, json={"tps_allocation": 90, "reason": ""}).status_code == 400
+        assert client.put("/api/v1/system/channels/NOPE/tps", json={"tps_allocation": 9, "reason": "nope!"}).status_code == 404
+        r = client.put(url, json={"tps_allocation": 90, "reason": "other SMSC traffic"})
+        assert r.status_code == 200 and r.json()["tps_allocation"] == 90
+        db.expire_all()
+        assert db.execute(text("SELECT tps_allocation FROM campaign.channel_configs WHERE channel='SMS'")).scalar() == 90
+        assert db.execute(text("SELECT count(*) FROM campaign.audit_logs WHERE action='channel.tps_updated' "
+                               "AND entity_id='SMS'")).scalar() >= 1
+    finally:
+        app.dependency_overrides.clear()
+        db.execute(text("UPDATE campaign.channel_configs SET tps_allocation = 140 WHERE channel = 'SMS'"))
+        db.commit()
