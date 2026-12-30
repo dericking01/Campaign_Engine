@@ -252,3 +252,36 @@ def test_general_campaign_switches_between_template_and_text(db, published):
     ss.save_variants(db, db.get(Campaign, cid), [])
     db.commit()
     assert ss.list_variants(db, cid) == []
+
+
+def test_detail_reports_template_content_not_missing(db):
+    """A campaign whose content comes from an approved template is not
+    reported as missing content (regression: 'IVR: message content is required')."""
+    from fastapi.testclient import TestClient
+
+    from app.core.deps import get_current_user
+    from app.main import app
+    from app.models.user import User
+    from .factory import make_base, make_campaign, msisdn
+
+    base_id, _ = make_base(db, {"Z1": [msisdn(1)]})
+    cid = make_campaign(db, base_id, {"Z1": 1}, channels=("IVR",))
+    db.execute(text("UPDATE campaign.campaigns SET message_template = NULL WHERE id = :c"), {"c": cid})
+    tid = db.execute(text("INSERT INTO campaign.message_templates (name, channel, status) "
+                          "VALUES ('ivr t', 'IVR', 'APPROVED') RETURNING id")).scalar()
+    vid = db.execute(text("INSERT INTO campaign.message_template_versions (template_id, version, body, encoding, "
+                          "characters, segments, approved_at) VALUES (:t, 1, 'Habari IVR', 'GSM-7', 10, 1, now()) "
+                          "RETURNING id"), {"t": tid}).scalar()
+    db.execute(text("INSERT INTO campaign.campaign_variants (campaign_id, variant_key, channel, template_version_id, "
+                    "body, priority, weight) VALUES (:c, 'A', 'IVR', :v, 'Habari IVR', 100, 100)"), {"c": cid, "v": vid})
+    db.execute(text("INSERT INTO campaign.users (email, password_hash, role) VALUES ('tpl@itest.example', 'x', "
+                    "'SUPER_ADMIN') ON CONFLICT (email) DO NOTHING"))
+    db.commit()
+    user = db.query(User).filter(User.email == "tpl@itest.example").one()
+    app.dependency_overrides[get_current_user] = lambda: user
+    try:
+        d = TestClient(app).get(f"/api/v1/campaigns/{cid}/detail").json()
+    finally:
+        app.dependency_overrides.clear()
+    assert d["content_errors"] == [] and d["content_source"] == "TEMPLATE"
+    assert d["effective_messages"] == {"IVR": "Habari IVR"}

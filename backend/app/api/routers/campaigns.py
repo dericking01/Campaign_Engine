@@ -313,7 +313,7 @@ def campaign_detail(campaign_id: int, db: Session = Depends(get_db)) -> dict:
     c = _campaign_or_404(db, campaign_id)
     allocs = db.execute(text("SELECT zone_code, allocation_value, base_id FROM campaign.campaign_zone_allocations "
                              "WHERE campaign_id = :c ORDER BY zone_code, base_id"), {"c": c.id}).mappings().all()
-    content_info, content_errors = validate_messages(c.channels, c.message_template, c.channel_messages)
+    content_info, content_errors, effective, source = _content_state(db, c, validate_messages)
     sched = _schedule_row(db, c.id)
     executions = db.execute(text("""
         SELECT planned_date, action, campaign_run_id, detail, created_at FROM campaign.schedule_executions
@@ -336,6 +336,7 @@ def campaign_detail(campaign_id: int, db: Session = Depends(get_db)) -> dict:
         "approval_note": c.approval_note, "automation_enabled": c.automation_enabled, "archived_at": c.archived_at,
         "approval": approval_state(db, c), "active_run_id": active_run_id(db, c.id),
         "content": content_info, "content_errors": content_errors,
+        "content_source": source, "effective_messages": effective,
         "schedule": sched, "next_planned_dates": next_planned_dates(sched, 5) if sched else [],
         "schedule_executions": [dict(e) for e in executions],
         "campaign_type": c.campaign_type, "intent": c.intent, "subscriber_policy": c.subscriber_policy,
@@ -511,6 +512,31 @@ def _variants(db: Session, campaign_id: int) -> list[dict]:
     from app.services import strategy_service as ss
 
     return ss.list_variants(db, campaign_id)
+
+
+def _content_state(db: Session, c: Campaign, validate_messages) -> tuple[dict, list, dict, str]:
+    """What each channel will send, for the campaign detail. Attached template
+    variants take precedence over the campaign's own text (as at approval and
+    dispatch), so a template-based campaign is not reported as missing
+    content."""
+    from app.services import strategy_service as ss
+
+    variants = ss.list_variants(db, c.id)
+    if not variants:
+        info, errors = validate_messages(c.channels, c.message_template, c.channel_messages)
+        bodies = {ch: (c.channel_messages or {}).get(ch) or c.message_template or "" for ch in c.channels}
+        return info, errors, bodies, "TEXT"
+    bodies: dict[str, str] = {}
+    for v in variants:
+        if not v["is_control"] and v["body_preview"]:
+            bodies.setdefault(v["channel"], v["body_preview"])
+    info, errors = validate_messages(c.channels, None, bodies)
+    errors = [e.replace("message content is required", "no template attached") for e in errors]
+    try:
+        ss.validate(c, variants)
+    except ss.StrategyError as exc:
+        errors.append(str(exc))
+    return info, errors, bodies, "TEMPLATE"
 
 
 def _assert_content_ready(db: Session, c: Campaign, validate_messages) -> None:

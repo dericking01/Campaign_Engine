@@ -484,6 +484,10 @@ export interface CampaignDetail extends CampaignSummary {
   /** Every base the campaign draws from (primary base included). */
   base_ids?: number[];
   bases?: { id: number; name: string }[];
+  /** TEMPLATE when approved template variants supply the content. */
+  content_source?: "TEMPLATE" | "TEXT";
+  /** What each channel will send (template body or the campaign's own text). */
+  effective_messages?: Record<string, string>;
   approved_by: number | null;
   approved_at: string | null;
   approval_note: string | null;

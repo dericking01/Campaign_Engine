@@ -306,7 +306,9 @@ export function CampaignDetailPanel({
                     ["Staff copies", c.include_staff_notifications ? "yes" : "no"],
                   ]}
                 />
-                <h4 className="mb-2 mt-5 text-[13px] font-semibold text-ink">Content</h4>
+                <h4 className="mb-2 mt-5 text-[13px] font-semibold text-ink">
+                  Content{c.content_source === "TEMPLATE" && <span className="ml-2 font-normal text-ink-faint">from approved template</span>}
+                </h4>
                 <div className="space-y-2.5">
                   {c.channels.map((ch) => (
                     <div key={ch}>
@@ -319,7 +321,7 @@ export function CampaignDetailPanel({
                         )}
                       </p>
                       <p className="whitespace-pre-wrap rounded-lg border border-line bg-surface px-3 py-2 text-[12.5px] text-ink-muted">
-                        {c.channel_messages[ch] || c.message_template || "—"}
+                        {c.effective_messages?.[ch] || c.channel_messages[ch] || c.message_template || "—"}
                       </p>
                     </div>
                   ))}
