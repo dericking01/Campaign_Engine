@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from app.core.logging import get_logger
 from app.models.campaigns import Campaign, CampaignRun, CampaignZoneAllocation
 from app.rotation.engine import rotate_zone, zone_already_processed
-from app.services import run_progress
+from app.services import run_progress, table_stats
 
 logger = get_logger(component="campaign_service")
 
@@ -279,6 +279,9 @@ def generate_audience(db: Session, campaign_run_id: int) -> None:
             continue
         if base_id not in versions:
             versions[base_id] = _current_base_version_id(db, base_id)
+        # Fresh planner statistics before each zone's single large statement
+        # (an earlier zone's reservations or a bulk delete can make them stale).
+        table_stats.refresh_if_stale(db)
         z_started = time.monotonic()
         run_progress.step(campaign_run_id, "breakdown", zone=label, quota=quota)
         result = rotate_zone(
