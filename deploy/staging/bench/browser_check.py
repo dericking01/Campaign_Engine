@@ -129,26 +129,30 @@ def main() -> int:
         check("campaign_product_exclusion_dropdown", campaign_product_picker)
 
         def campaign_base_zones_and_estimate():
-            base_id, n_zones, name = json.loads(stg.scalar(
-                "select json_build_array(b.id, count(distinct bm.territory), b.name) from campaign.bases b "
-                "join campaign.base_versions v on v.base_id=b.id and v.is_current "
+            raw = stg.scalar(
+                "select string_agg(id || ':' || zones, ',') from (select b.id, count(distinct bm.territory) as zones "
+                "from campaign.bases b join campaign.base_versions v on v.base_id=b.id and v.is_current "
                 "join campaign.base_members bm on bm.base_version_id=v.id "
-                "where bm.territory is not null group by b.id order by count(*) limit 1"))
+                "where bm.territory is not null group by b.id order by b.id limit 2) x")
+            picks = [{"id": int(p.split(":")[0]), "zones": int(p.split(":")[1])} for p in str(raw).split(",")]
             page.goto(f"{st.BASE}/campaigns")
             page.get_by_role("button", name="New Campaign").click()
-            page.get_by_test_id("base-select").select_option(str(base_id))
-            grid = page.get_by_test_id("zone-allocations")
-            expect(grid).to_be_visible(timeout=10000)
+            page.get_by_test_id("base-picker").click()
+            for b in picks:
+                page.get_by_test_id(f"base-option-{b['id']}").check()
+            page.keyboard.press("Escape")
+            expect(page.get_by_test_id("zone-allocations")).to_be_visible(timeout=10000)
             inputs = page.locator("[data-testid^=zone-allocation-]")
-            expect(inputs).to_have_count(int(n_zones))
+            expect(inputs).to_have_count(sum(int(b["zones"]) for b in picks), timeout=15000)
             page.get_by_test_id("audience-estimate-run").click()
             row = page.locator("[data-testid^=estimate-]").first
             expect(row).to_be_visible(timeout=60000)
-            page.get_by_test_id("zone-allocations").scroll_into_view_if_needed()
-            shot("02e_campaign_base_zones_estimate")
-            txt = row.inner_text().replace("\n", " ").replace("\t", " ")
+            n_rows = page.locator("[data-testid^=estimate-]").count()
+            n_inputs = inputs.count()
+            page.get_by_test_id("audience-estimate").scroll_into_view_if_needed()
+            shot("02e_campaign_bases_zones_estimate")
             page.get_by_role("button", name="Cancel").click()
-            return f"{name}: {n_zones} zone input(s); {txt}"
+            return f"{len(picks)} bases, {n_inputs} zone inputs, {n_rows} estimate rows"
         check("campaign_base_zones_and_eligibility_estimate", campaign_base_zones_and_estimate)
 
         def campaign_columns_menu():
