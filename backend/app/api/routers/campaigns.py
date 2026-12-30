@@ -31,6 +31,7 @@ class CampaignOut(BaseModel):
     approval_status: str = "PENDING_APPROVAL"
     automation_enabled: bool = False
     archived_at: datetime | None = None
+    created_at: datetime | None = None
     campaign_type: str = "GENERAL"
     intent: str = "ACQUISITION"
     subscriber_policy: str = "EXCLUDE_SUBSCRIBED"

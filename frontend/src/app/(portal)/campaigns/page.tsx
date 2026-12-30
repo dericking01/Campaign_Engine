@@ -6,7 +6,7 @@ import { Megaphone, Plus } from "lucide-react";
 import { api } from "@/services/api";
 import { useAuth } from "@/features/auth/AuthProvider";
 import { useResource } from "@/lib/hooks";
-import { humanize } from "@/lib/format";
+import { fmtDateTime, humanize } from "@/lib/format";
 import { CampaignDetailPanel } from "@/features/campaigns/CampaignDetailPanel";
 import { CampaignForm } from "@/features/campaigns/CampaignForm";
 import { useBreadcrumbs } from "@/components/shell/Breadcrumbs";
@@ -92,6 +92,12 @@ export default function CampaignsPage() {
       ),
     },
     { id: "priority", header: "Priority", accessor: (c) => c.priority, align: "right" },
+    {
+      id: "created",
+      header: "Created",
+      accessor: (c) => c.created_at ?? "",
+      cell: (c) => <span className="whitespace-nowrap text-ink-muted">{fmtDateTime(c.created_at)}</span>,
+    },
     {
       id: "actions",
       header: <span className="sr-only">Actions</span>,

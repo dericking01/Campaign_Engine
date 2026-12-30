@@ -40,6 +40,7 @@ export interface CampaignSummary {
   approval_status?: "PENDING_APPROVAL" | "APPROVED" | "REJECTED";
   automation_enabled?: boolean;
   archived_at?: string | null;
+  created_at?: string | null;
   // Campaign Intelligence v1 strategy fields (optional until the backend ships them).
   campaign_type?: CampaignType;
   intent?: CampaignIntent;
