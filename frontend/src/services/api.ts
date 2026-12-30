@@ -27,6 +27,7 @@ import type {
   ChannelConfigItem,
   CreateCampaignPayload,
   CurrentUser,
+  CustomerProductStatus,
   DndListSummary,
   DropFile,
   EligibilityPreview,
@@ -370,6 +371,8 @@ export const api = {
     apiFetch<ImportSummary>(`/imports/${id}/retry-staging`, { method: "POST" }),
 
   dndLists: () => apiFetch<DndListSummary[]>("/dnd/lists"),
+
+  customerProducts: () => apiFetch<CustomerProductStatus[]>("/subscriptions/status"),
 
   syncSubscriptions: (productCode: string) =>
     apiFetch<{ product_code: string; upserted: number; unsubscribed: number }>(

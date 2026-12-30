@@ -102,6 +102,14 @@ export interface AudienceMembersPage {
   offset: number;
 }
 
+export interface CustomerProductStatus {
+  product_code: string;
+  label: string;
+  plan_code_pattern: string | null;
+  last_success_at: string | null;
+  subscribed_count: number | null;
+}
+
 export interface DndListSummary {
   id: number;
   name: string;

@@ -22,6 +22,7 @@ import {
 } from "@/types";
 import { Alert, Button, Checkbox, Drawer, Input, Section, Segmented, Select, useToast } from "@/components/ui";
 import { ContentEditor } from "./ContentEditor";
+import { ProductExclusionPicker } from "./ProductExclusionPicker";
 import { TemplateContentPicker } from "./TemplateContentPicker";
 
 const CHANNELS = ["SMS", "IVR", "DOCTOR"] as const;
@@ -50,7 +51,7 @@ interface FormState {
   zoneQuotaMode: "PERCENT" | "ABSOLUTE";
   dailyTarget: string;
   zoneAllocations: Record<string, string>;
-  productExclusionCodes: string;
+  productExclusionCodes: string[];
   dndListId: string;
   cooldownDays: string;
   cooldownCategory: string;
@@ -79,7 +80,7 @@ function initialState(c: CampaignDetail | null): FormState {
       zoneQuotaMode: "PERCENT",
       dailyTarget: "",
       zoneAllocations: {},
-      productExclusionCodes: "",
+      productExclusionCodes: ["AFYACALL_SUBSCRIBER"],
       dndListId: "",
       cooldownDays: "7",
       cooldownCategory: "",
@@ -105,7 +106,7 @@ function initialState(c: CampaignDetail | null): FormState {
     zoneQuotaMode: c.zone_quota_mode,
     dailyTarget: c.daily_target ? String(c.daily_target) : "",
     zoneAllocations: Object.fromEntries(c.zone_allocations.map((a) => [a.zone_code, String(a.allocation_value)])),
-    productExclusionCodes: c.product_exclusion_codes.join(", "),
+    productExclusionCodes: [...c.product_exclusion_codes],
     dndListId: c.dnd_list_id ? String(c.dnd_list_id) : "",
     cooldownDays: String(c.cooldown_days),
     cooldownCategory: c.cooldown_category ?? "",
@@ -146,6 +147,7 @@ export function CampaignForm({
   const bases = useResource(() => api.bases() as Promise<CampaignBaseSummary[]>, []);
   const zones = useResource(() => api.zones(), []);
   const dndLists = useResource(() => api.dndLists(), []);
+  const products = useResource(() => api.customerProducts(), []);
   const channelConfigs = useResource(() => api.channels(), []);
   const templates = useResource(() => api.templates({ status: "APPROVED" }), []);
   const savedVariants = useResource(editing ? () => api.campaignVariants(editing.id) : null, [editing?.id]);
@@ -229,10 +231,7 @@ export function CampaignForm({
       zone_allocations: allocations,
       zone_quota_mode: f.zoneQuotaMode,
       daily_target: f.dailyTarget ? Number(f.dailyTarget) : undefined,
-      product_exclusion_codes: f.productExclusionCodes
-        .split(",")
-        .map((c) => c.trim())
-        .filter(Boolean),
+      product_exclusion_codes: f.productExclusionCodes,
       dnd_list_id: f.dndListId ? Number(f.dndListId) : undefined,
       // Blank means the default of 7; 0 is a valid value and means no cooldown.
       cooldown_days: f.cooldownDays.trim() === "" || !Number.isFinite(Number(f.cooldownDays)) ? 7 : Math.trunc(Number(f.cooldownDays)),
@@ -417,11 +416,11 @@ export function CampaignForm({
                 </option>
               ))}
             </Select>
-            <Input
-              label="Excluded product codes (comma-separated)"
+            <ProductExclusionPicker
+              products={products.data ?? []}
               value={f.productExclusionCodes}
-              onChange={(e) => set("productExclusionCodes", e.target.value)}
-              placeholder="AFYACALL_SUBSCRIBER"
+              onChange={(codes) => set("productExclusionCodes", codes)}
+              targeting={f.subscriberPolicy === "TARGET_ACTIVE_SUBSCRIBERS"}
             />
             <div className="grid grid-cols-2 gap-4">
               <Input label="Cooldown days" type="number" min={0} max={365} hint="0 = no cooldown" value={f.cooldownDays} onChange={(e) => set("cooldownDays", e.target.value)} />
