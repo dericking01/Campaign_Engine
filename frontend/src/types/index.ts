@@ -103,6 +103,52 @@ export interface AudienceMembersPage {
   offset: number;
 }
 
+export interface BaseZones {
+  base_id: number;
+  base_version_id: number;
+  member_count: number | null;
+  zones: { zone: string; members: number }[];
+  unzoned_members: number;
+}
+
+export interface ZoneEstimate {
+  zone: string;
+  cycle_number: number;
+  base_members: number;
+  dnd: number;
+  already_subscribed: number;
+  not_subscribed: number;
+  lifecycle_not_matched: number;
+  cooldown: number;
+  frequency_cap: number;
+  rotation_consumed: number;
+  reusable_after_rotation: number;
+  available: number;
+}
+
+export interface AudienceEstimate {
+  base_id: number;
+  base_version_id: number;
+  member_count: number | null;
+  unzoned_members: number;
+  cooldown_category: string;
+  excluded_product_codes: string[];
+  subscriber_policy: string;
+  zones: ZoneEstimate[];
+  total_available: number;
+  computed_at: number;
+  duration_ms: number;
+  cached: boolean;
+}
+
+export interface AudienceEstimateRequest {
+  base_id: number;
+  excluded_product_codes: string[];
+  cooldown_category?: string;
+  subscriber_policy: string;
+  lifecycle_segment?: string | null;
+}
+
 export interface CustomerProductStatus {
   product_code: string;
   label: string;

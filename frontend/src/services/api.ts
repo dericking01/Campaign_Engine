@@ -27,6 +27,9 @@ import type {
   ChannelConfigItem,
   CreateCampaignPayload,
   CurrentUser,
+  AudienceEstimate,
+  AudienceEstimateRequest,
+  BaseZones,
   CustomerProductStatus,
   DndListSummary,
   DropFile,
@@ -373,6 +376,15 @@ export const api = {
   dndLists: () => apiFetch<DndListSummary[]>("/dnd/lists"),
 
   customerProducts: () => apiFetch<CustomerProductStatus[]>("/subscriptions/status"),
+
+  baseZones: (baseId: number) => apiFetch<BaseZones>(`/bases/${baseId}/zones`),
+
+  audienceEstimate: (req: AudienceEstimateRequest) =>
+    apiFetch<AudienceEstimate>("/audience/estimate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(req),
+    }),
 
   syncSubscriptions: (productCode: string) =>
     apiFetch<{ product_code: string; upserted: number; unsubscribed: number }>(

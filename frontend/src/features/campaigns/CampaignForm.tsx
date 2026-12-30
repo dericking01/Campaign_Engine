@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Plus, Save } from "lucide-react";
 import { api } from "@/services/api";
 import { errorMessage, useResource } from "@/lib/hooks";
-import { humanize } from "@/lib/format";
+import { fmtNumber, humanize } from "@/lib/format";
 import {
   CAMPAIGN_INTENTS,
   CAMPAIGN_TYPES,
@@ -22,6 +22,7 @@ import {
 } from "@/types";
 import { Alert, Button, Checkbox, Drawer, Input, Section, Segmented, Select, useToast } from "@/components/ui";
 import { ContentEditor } from "./ContentEditor";
+import { AudienceEstimatePanel } from "./AudienceEstimatePanel";
 import { ProductExclusionPicker } from "./ProductExclusionPicker";
 import { TemplateContentPicker } from "./TemplateContentPicker";
 
@@ -148,6 +149,7 @@ export function CampaignForm({
   const zones = useResource(() => api.zones(), []);
   const dndLists = useResource(() => api.dndLists(), []);
   const products = useResource(() => api.customerProducts(), []);
+  const baseZones = useResource(f.baseId ? () => api.baseZones(Number(f.baseId)) : null, [f.baseId]);
   const channelConfigs = useResource(() => api.channels(), []);
   const templates = useResource(() => api.templates({ status: "APPROVED" }), []);
   const savedVariants = useResource(editing ? () => api.campaignVariants(editing.id) : null, [editing?.id]);
@@ -173,6 +175,45 @@ export function CampaignForm({
   const set = <K extends keyof FormState>(k: K, v: FormState[K]) => setF((s) => ({ ...s, [k]: v }));
   const channelList = useMemo(() => Array.from(f.channels), [f.channels]);
   const totalAllocation = Object.values(f.zoneAllocations).reduce((sum, v) => sum + (parseFloat(v) || 0), 0);
+
+  // Zone quotas follow the selected base: only the zones its current version
+  // covers, plus any saved allocation for a zone the base no longer has.
+  // Ignore the previous base's zones while the newly selected base loads.
+  const zonesOfBase = baseZones.data?.base_id === Number(f.baseId) ? baseZones.data : undefined;
+  const baseZoneCodes = useMemo(() => (zonesOfBase?.zones ?? []).map((z) => z.zone), [zonesOfBase]);
+  const zoneLabel = (code: string) => (zones.data ?? []).find((z) => z.code === code)?.label ?? code;
+  const strayZones = zonesOfBase
+    ? Object.entries(f.zoneAllocations)
+        .filter(([code, v]) => v.trim() !== "" && parseFloat(v) > 0 && !baseZoneCodes.includes(code))
+        .map(([code]) => code)
+    : [];
+  useEffect(() => {
+    // A base with a single zone: give it the whole daily target.
+    if (baseZoneCodes.length === 1 && Object.keys(f.zoneAllocations).length === 0 && f.zoneQuotaMode === "PERCENT")
+      setF((s) => ({ ...s, zoneAllocations: { [baseZoneCodes[0]]: "100" } }));
+  }, [baseZoneCodes, f.zoneAllocations, f.zoneQuotaMode]);
+  const requestedByZone = useMemo(() => {
+    const out: Record<string, number> = {};
+    const target = Number(f.dailyTarget) || 0;
+    for (const [code, v] of Object.entries(f.zoneAllocations)) {
+      const n = parseFloat(v) || 0;
+      if (n > 0) out[code] = f.zoneQuotaMode === "PERCENT" ? Math.floor((target * n) / 100) : Math.floor(n);
+    }
+    return out;
+  }, [f.zoneAllocations, f.zoneQuotaMode, f.dailyTarget]);
+  const estimateRequest = useMemo(
+    () =>
+      f.baseId
+        ? {
+            base_id: Number(f.baseId),
+            excluded_product_codes: [...f.productExclusionCodes].sort(),
+            cooldown_category: f.cooldownCategory.trim() || undefined,
+            subscriber_policy: f.subscriberPolicy,
+            lifecycle_segment: f.lifecycleSegment || null,
+          }
+        : null,
+    [f.baseId, f.productExclusionCodes, f.cooldownCategory, f.subscriberPolicy, f.lifecycleSegment]
+  );
 
   // Sender ID choices: each channel's own default (SMS/IVR 15723, DOCTOR
   // AFYACALL out of the box), or one configured sender for every channel.
@@ -207,6 +248,7 @@ export function CampaignForm({
     if (f.channels.size === 0) return setError("Select at least one channel.");
     if (!f.baseId) return setError("Select a base.");
     if (allocations.length === 0) return setError("Set at least one zone allocation.");
+    if (strayZones.length) return setError(`Remove the quota for ${strayZones.map(zoneLabel).join(", ")}: the selected base has no customers there.`);
     if (f.zoneQuotaMode === "PERCENT" && (!f.dailyTarget || Number(f.dailyTarget) <= 0))
       return setError("Daily target is required for percentage-mode allocation.");
     const holdout = Number(f.holdoutPct);
@@ -400,7 +442,18 @@ export function CampaignForm({
 
         <Section title="Audience">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <Select label="Base" required value={f.baseId} onChange={(e) => set("baseId", e.target.value)}>
+            <Select
+              label="Base"
+              required
+              value={f.baseId}
+              onChange={(e) => setF((s) => ({ ...s, baseId: e.target.value, zoneAllocations: {} }))}
+              hint={
+                zonesOfBase
+                  ? `${fmtNumber(zonesOfBase.member_count ?? 0)} members in ${zonesOfBase.zones.map((z) => zoneLabel(z.zone)).join(", ") || "no zone"}`
+                  : undefined
+              }
+              data-testid="base-select"
+            >
               <option value="">Select a base...</option>
               {(bases.data ?? []).map((b) => (
                 <option key={b.id} value={b.id}>
@@ -461,20 +514,47 @@ export function CampaignForm({
               </span>
             )}
           </div>
-          {zones.data && zones.data.length === 0 && <p className="text-[12.5px] text-ink-faint">No zones configured — add zones in Settings.</p>}
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-            {(zones.data ?? []).map((z) => (
-              <Input
-                key={z.code}
-                size="sm"
-                label={z.label}
-                type="number"
-                min={0}
-                value={f.zoneAllocations[z.code] ?? ""}
-                onChange={(e) => set("zoneAllocations", { ...f.zoneAllocations, [z.code]: e.target.value })}
-                placeholder="0"
-              />
-            ))}
+          {!f.baseId ? (
+            <p className="text-[12.5px] text-ink-faint">Select a base first: quotas are set per zone the base covers.</p>
+          ) : !zonesOfBase && !baseZones.error ? (
+            <p className="text-[12.5px] text-ink-faint">Loading the base&apos;s zones...</p>
+          ) : baseZones.error ? (
+            <p className="text-[12.5px] text-danger-ink">Could not load the base&apos;s zones.</p>
+          ) : baseZoneCodes.length === 0 ? (
+            <p className="text-[12.5px] text-danger-ink">This base has no members with a zone, so no quota can reach anyone.</p>
+          ) : (
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3" data-testid="zone-allocations">
+              {(zonesOfBase?.zones ?? []).map((z) => (
+                <Input
+                  key={z.zone}
+                  size="sm"
+                  label={zoneLabel(z.zone)}
+                  hint={`${fmtNumber(z.members)} members`}
+                  type="number"
+                  min={0}
+                  value={f.zoneAllocations[z.zone] ?? ""}
+                  onChange={(e) => set("zoneAllocations", { ...f.zoneAllocations, [z.zone]: e.target.value })}
+                  placeholder="0"
+                  data-testid={`zone-allocation-${z.zone}`}
+                />
+              ))}
+              {strayZones.map((code) => (
+                <Input
+                  key={code}
+                  size="sm"
+                  label={zoneLabel(code)}
+                  error="Not in this base"
+                  type="number"
+                  min={0}
+                  value={f.zoneAllocations[code] ?? ""}
+                  onChange={(e) => set("zoneAllocations", { ...f.zoneAllocations, [code]: e.target.value })}
+                />
+              ))}
+            </div>
+          )}
+          <div className="mt-5 border-t border-line pt-4">
+            <p className="mb-2 text-[13px] font-medium text-ink-muted">Eligible audience</p>
+            <AudienceEstimatePanel request={estimateRequest} requested={requestedByZone} zoneLabel={zoneLabel} />
           </div>
         </Section>
 
