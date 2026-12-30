@@ -148,7 +148,7 @@ def read(db, run_id: int) -> dict | None:
     run = db.execute(text("""
         SELECT r.id, r.status, r.status_reason, r.created_at, r.started_at, r.dispatch_published_at,
                r.campaign_id, c.base_id,
-               (SELECT sum(member_count) FROM campaign.base_versions v WHERE v.is_current
+               (SELECT sum(member_count)::bigint FROM campaign.base_versions v WHERE v.is_current
                   AND (v.base_id = c.base_id OR v.base_id IN (SELECT base_id FROM campaign.campaign_zone_allocations
                                                               WHERE campaign_id = c.id))) AS base_members,
                (SELECT total_eligible FROM campaign.audience_snapshots s WHERE s.campaign_run_id = r.id) AS audience
