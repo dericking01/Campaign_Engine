@@ -21,8 +21,10 @@ Permanent business rules. Details and history are in `docs/decisions.md`.
 
 - The engine is independent of the legacy PHP runner. Campaign cooldowns
   (`campaign.cooldown_state`) come only from the engine's own runs.
-- Legacy contact history is never imported as cooldowns. The legacy
-  importer was removed and its 9.16M imported rows were deleted.
+- Legacy contact history is never imported, neither as cooldowns nor
+  into the frequency ledger. The legacy importer was removed; its 9.16M
+  cooldown rows and the 8.44M legacy frequency rows were deleted. The
+  2-per-7-days cap counts the engine's own sends.
 - Do not reopen this decision.
 
 ## Dispatch safeguards (never weaken)

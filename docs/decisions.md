@@ -1825,8 +1825,12 @@ implemented as defaults that the business must confirm before production.
     1.29M engine cooldowns were kept.
   * `app/maintenance/import_legacy_contacts.py` was removed so the history
     cannot be re-imported.
-  * The rolling 2-per-7-days ledger (`campaign.contact_frequency`) is a
-    separate mandatory safeguard. Its legacy backfill rows were not touched
-    by this decision.
+  * The same applies to the rolling 2-per-7-days ledger
+    (`campaign.contact_frequency`): its 8,437,965 legacy backfill rows
+    (`source = 'LEGACY_IMPORT'`, weight 2, sends of 22-28 Dec) were deleted
+    the same day by owner decision, audited as `frequency.legacy_removed`.
+    The cap itself is unchanged and counts the engine's own sends only.
+    Owner accepted that a customer the legacy runner messaged in its last
+    week can receive up to 2 engine messages in the following 7 days.
   * `/bases` shows, per base, the members in cooldown now and when they
     clear (`GET /bases/cooldown`, refreshed in the background).
