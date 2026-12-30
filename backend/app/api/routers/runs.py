@@ -43,6 +43,17 @@ def list_runs(db: Session = Depends(get_db)) -> list[CampaignRun]:
     return db.query(CampaignRun).order_by(CampaignRun.run_date.desc()).limit(200).all()
 
 
+@router.get("/upcoming", dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))])
+def upcoming_runs(db: Session = Depends(get_db)) -> dict:
+    """Scheduled campaigns with no run yet: when each will be prepared, or
+    why the scheduler is not preparing it (approval, missed start, skip)."""
+    from app.services import upcoming_runs as up
+
+    out = up.upcoming(db)
+    db.rollback()
+    return out
+
+
 @router.get(
     "/{run_id}", response_model=CampaignRunOut, dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))]
 )
