@@ -110,6 +110,46 @@ def main() -> int:
             return f"{default}; {len(opts)} sender options"
         check("campaign_template_picker_and_sender_dropdown", campaign_template_and_sender)
 
+        def campaign_product_picker():
+            page.goto(f"{st.BASE}/campaigns")
+            page.get_by_role("button", name="New Campaign").click()
+            picker = page.get_by_test_id("product-exclusion")
+            expect(picker).to_contain_text("AFYACALL_SUBSCRIBER", timeout=10000)
+            picker.click()
+            box = page.get_by_test_id("product-AFYACALL_SUBSCRIBER")
+            expect(box).to_be_checked()
+            n = page.locator("[data-testid^=product-AFYACALL_]").count()
+            assert n >= 4, n
+            box.uncheck()
+            expect(page.get_by_text("current subscribers receive this campaign")).to_be_visible()
+            shot("02c_campaign_product_picker")
+            page.keyboard.press("Escape")
+            page.get_by_role("button", name="Cancel").click()
+            return f"{n} products, AFYACALL_SUBSCRIBER default"
+        check("campaign_product_exclusion_dropdown", campaign_product_picker)
+
+        def campaign_columns_menu():
+            page.goto(f"{st.BASE}/campaigns")
+            page.get_by_role("button", name="Choose columns").click()
+            items = page.get_by_role("menuitemcheckbox")
+            expect(items.first).to_be_visible(timeout=10000)
+            n = items.count()
+            last = items.nth(n - 1)
+            last.scroll_into_view_if_needed()
+            # Not clipped: the last item is the topmost element at its centre.
+            hit = last.evaluate("el => { const r = el.getBoundingClientRect();"
+                                " const t = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);"
+                                " return !!t && el.contains(t); }")
+            assert hit, "last column option is clipped"
+            created = page.get_by_role("menuitemcheckbox", name="Created")
+            if created.get_attribute("aria-checked") != "true":
+                created.click()
+            page.keyboard.press("Escape")
+            expect(page.get_by_role("columnheader", name="Created")).to_be_visible()
+            shot("02d_campaign_columns_menu")
+            return f"{n} column options, all reachable; Created column shown"
+        check("campaign_columns_menu_and_created_column", campaign_columns_menu)
+
         def campaign_detail():
             page.goto(f"{st.BASE}/campaigns")
             page.get_by_role("checkbox", name="Show archived").check()
