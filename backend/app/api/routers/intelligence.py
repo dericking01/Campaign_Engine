@@ -3,22 +3,37 @@ only - no customer identifiers are ever returned. format=csv exports need
 reports:export."""
 
 import csv
+import hashlib
 import io
+import json
 from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.core.db import get_db
 from app.core.deps import get_current_user, require_action
+from app.core.logging import get_logger
 from app.core.permissions import Action, role_can
+from app.redis.client import get_redis
 from app.models.user import User
 from app.services import intelligence_service as svc
 from app.services.rbac import get_role_actions
 
 router = APIRouter(prefix="/intelligence", tags=["intelligence"])
 VIEW = [Depends(require_action(Action.REPORTS_VIEW))]
+logger = get_logger()
+
+# Analytics change only when the analytics worker refreshes them (every
+# 5 min), but a large campaign's page reads its whole message history (about
+# 4 s per statement for a 1M-message run). Results are cached per endpoint,
+# arguments and filters for CACHE_TTL_SECONDS, so a page is at most one
+# refresh interval older than the analytics it shows (meta.refreshed_at says
+# when those were refreshed). Aggregates only: no customer identifiers.
+CACHE_KEY = "campaign:intelligence:{}"
+CACHE_TTL_SECONDS = 300
 
 
 def filters(from_: date | None = Query(None, alias="from"), to: date | None = None, product_code: str | None = None,
@@ -51,13 +66,39 @@ def _maybe_csv(fmt: str | None, rows: list[dict], name: str, db: Session, user: 
                              headers={"Content-Disposition": f'attachment; filename="{name}.csv"'})
 
 
-def _call(fn, *a):
+def _cache_key(fn, args: tuple) -> str | None:
     try:
-        return fn(*a)
+        parts = [fn.__name__]
+        for a in args:
+            parts.append(a.params() if isinstance(a, svc.Filters) else a)
+        raw = json.dumps(parts, default=str, sort_keys=True)
+        return CACHE_KEY.format(hashlib.sha256(raw.encode()).hexdigest()[:32])
+    except Exception as exc:  # noqa: BLE001 - no cache, still correct
+        logger.warning("intelligence.cache_key_failed", error=type(exc).__name__)
+        return None
+
+
+def _call(fn, db: Session, *a):
+    key = _cache_key(fn, a)
+    if key:
+        try:
+            raw = get_redis().get(key)
+            if raw:
+                return json.loads(raw)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("intelligence.cache_read_failed", error=type(exc).__name__)
+    try:
+        data = jsonable_encoder(fn(db, *a))
     except LookupError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    if key:
+        try:
+            get_redis().set(key, json.dumps(data), ex=CACHE_TTL_SECONDS)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("intelligence.cache_write_failed", error=type(exc).__name__)
+    return data
 
 
 @router.get("/overview", dependencies=VIEW)
