@@ -40,6 +40,7 @@ class AudienceMember(Base):
     campaign_run_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     customer_msisdn: Mapped[str] = mapped_column(String(12), nullable=False)
     zone: Mapped[str | None] = mapped_column(String)
+    base_id: Mapped[int | None] = mapped_column(BigInteger)
     eligible: Mapped[bool] = mapped_column(Boolean, nullable=False)
     exclusion_reason: Mapped[str | None] = mapped_column(String)
     source_snapshot: Mapped[dict | None] = mapped_column(JSONB)

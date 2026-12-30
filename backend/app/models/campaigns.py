@@ -66,6 +66,9 @@ class CampaignZoneAllocation(Base):
     campaign_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("campaign.campaigns.id", ondelete="CASCADE"), nullable=False
     )
+    # The base this quota draws from: a campaign may use several bases, and
+    # two bases can cover the same zone.
+    base_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("campaign.bases.id"), nullable=False)
     zone_code: Mapped[str] = mapped_column(String, ForeignKey("campaign.zone_configs.code"), nullable=False)
     allocation_value: Mapped[float] = mapped_column(Numeric, nullable=False)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
