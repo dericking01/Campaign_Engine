@@ -1127,6 +1127,26 @@ export interface RunProgressStep {
   detail: Record<string, unknown>;
 }
 
+export type UpcomingRunState = "WAITING" | "PREPARING" | "NEEDS_APPROVAL" | "WILL_BE_MISSED" | "SKIPPED" | "DEFERRED";
+
+export interface UpcomingRun {
+  schedule_id: number;
+  campaign_id: number;
+  campaign_name: string;
+  channels: string[];
+  schedule_type: string;
+  date: string;
+  prepare_at: string;
+  window_start: string;
+  window_end: string;
+  start_by: string;
+  catch_up_missed: boolean;
+  continue_next_window: boolean;
+  state: UpcomingRunState;
+  detail: string | null;
+  following_date: string | null;
+}
+
 export interface RunProgress {
   run_id: number;
   status: string;

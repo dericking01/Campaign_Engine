@@ -1,12 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Activity, PauseCircle, PlayCircle, Radar, Rocket, StopCircle, X } from "lucide-react";
 import { api } from "@/services/api";
 import { useAuth } from "@/features/auth/AuthProvider";
 import type { CampaignRun, CampaignSummary } from "@/types";
 import { RunMonitorPanel } from "@/features/runs/RunMonitorPanel";
+import { PREPARING_STATUSES, RUN_STATUS_LABEL, RUN_STATUS_TONE, RunStageCell, UpcomingRunsCard } from "@/features/runs/RunStage";
 import { PageHeader } from "@/components/PageHeader";
 import { useBreadcrumbs } from "@/components/shell/Breadcrumbs";
 import { Badge, Button, Card, CardHeader, DataTable, EmptyState, ErrorState, useConfirm, useToast } from "@/components/ui";
@@ -14,6 +15,7 @@ import { errorMessage, useResource } from "@/lib/hooks";
 import { fmtDate, fmtDateTime } from "@/lib/format";
 
 const STARTABLE_STATUSES = ["READY", "SCHEDULED"];
+const IN_PROGRESS_STATUSES = [...PREPARING_STATUSES, "RUNNING", "PAUSED"];
 const ACTIVE_STATUSES = ["RUNNING", "PAUSED"];
 
 type RunAction = "start" | "pause" | "resume" | "stop";
@@ -37,7 +39,19 @@ export default function ExecutionMonitorPage() {
     if (q && Number(q)) setSelectedRunId(Number(q));
   }, []);
 
-  useBreadcrumbs(selectedRunId ? [{ label: `Run #${selectedRunId}` }] : []);
+  // Open the monitor on a run that starts preparing, once per run, so the
+  // audience build is visible without hunting for it. Closing it sticks.
+  const autoOpened = useRef<Set<number>>(new Set());
+  useEffect(() => {
+    if (selectedRunId != null || !runs.data) return;
+    const preparing = runs.data.find((r) => PREPARING_STATUSES.includes(r.status) && !autoOpened.current.has(r.id));
+    if (preparing) {
+      autoOpened.current.add(preparing.id);
+      setSelectedRunId(preparing.id);
+    }
+  }, [runs.data, selectedRunId]);
+
+  useBreadcrumbs(selectedRunId ?[{ label: `Run #${selectedRunId}` }] : []);
 
   const campaignName = useCallback(
     (campaignId: number) => campaigns.data?.find((c) => c.id === campaignId)?.name ?? `Campaign #${campaignId}`,
@@ -94,7 +108,7 @@ export default function ExecutionMonitorPage() {
   const sortedRuns = useMemo(
     () =>
       [...(runs.data ?? [])].sort((a, b) => {
-        const rank = (s: string) => (ACTIVE_STATUSES.includes(s) ? 0 : STARTABLE_STATUSES.includes(s) ? 1 : 2);
+        const rank = (s: string) => (IN_PROGRESS_STATUSES.includes(s) ? 0 : STARTABLE_STATUSES.includes(s) ? 1 : 2);
         const byRank = rank(a.status) - rank(b.status);
         return byRank !== 0 ? byRank : b.run_date.localeCompare(a.run_date) || b.id - a.id;
       }),
@@ -103,6 +117,7 @@ export default function ExecutionMonitorPage() {
 
   const statuses = useMemo(() => Array.from(new Set((runs.data ?? []).map((r) => r.status))).sort(), [runs.data]);
   const activeCount = (runs.data ?? []).filter((r) => ACTIVE_STATUSES.includes(r.status)).length;
+  const preparingCount = (runs.data ?? []).filter((r) => PREPARING_STATUSES.includes(r.status)).length;
   const selected = runs.data?.find((r) => r.id === selectedRunId);
 
   return (
@@ -110,13 +125,18 @@ export default function ExecutionMonitorPage() {
       <PageHeader
         eyebrow="Campaigns"
         title="Execution Monitor"
-        description="Live progress, actual throughput and ETA, failure and suppression breakdowns, failed-message review and ambiguous-outcome reconciliation."
+        description="Scheduled campaigns waiting to be prepared, each run's live stage from audience preparation to sending, actual throughput and ETA, failure and suppression breakdowns, failed-message review and ambiguous-outcome reconciliation."
         meta={
           runs.data ? (
             <>
               <Badge tone={activeCount ? "info" : "neutral"} dot>
                 {activeCount} active
               </Badge>
+              {preparingCount > 0 && (
+                <Badge tone="info" dot>
+                  {preparingCount} preparing
+                </Badge>
+              )}
               <span>Live · refreshes every 3 s</span>
             </>
           ) : undefined
@@ -138,6 +158,8 @@ export default function ExecutionMonitorPage() {
           <RunMonitorPanel key={selectedRunId} runId={selectedRunId} />
         </Card>
       )}
+
+      <UpcomingRunsCard />
 
       <Card padded={false}>
         {runs.error && !runs.data ? (
@@ -173,10 +195,17 @@ export default function ExecutionMonitorPage() {
                 accessor: (r) => r.status,
                 cell: (r) => (
                   <span className="flex flex-wrap items-center gap-2">
-                    <Badge dot>{r.status}</Badge>
+                    <Badge dot tone={RUN_STATUS_TONE[r.status] ?? "neutral"} title={r.status}>
+                      {RUN_STATUS_LABEL[r.status] ?? r.status.replace(/_/g, " ")}
+                    </Badge>
                     {r.status_reason && <span className="text-[12px] text-ink-faint">{r.status_reason}</span>}
                   </span>
                 ),
+              },
+              {
+                id: "stage",
+                header: "Stage",
+                cell: (r) => <RunStageCell runId={r.id} status={r.status} />,
               },
               { id: "started", header: "Started", accessor: (r) => r.started_at, defaultHidden: true, cell: (r) => fmtDateTime(r.started_at) },
               { id: "completed", header: "Completed", accessor: (r) => r.completed_at, defaultHidden: true, cell: (r) => fmtDateTime(r.completed_at) },

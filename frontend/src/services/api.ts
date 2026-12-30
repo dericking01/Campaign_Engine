@@ -32,6 +32,7 @@ import type {
   BaseRotation,
   BaseRotationDetail,
   BasesCooldown,
+  UpcomingRun,
   BaseZones,
   CustomerProductStatus,
   DndListSummary,
@@ -430,6 +431,7 @@ export const api = {
     apiFetch<CampaignRun>(`/campaign-runs/${runId}/regenerate-audience`, json("POST")),
 
   runReport: (runId: number) => apiFetch<RunReport>(`/reports/runs/${runId}`),
+  upcomingRuns: () => apiFetch<{ now: string; upcoming: UpcomingRun[] }>("/campaign-runs/upcoming"),
   runProgress: (runId: number) => apiFetch<RunProgress>(`/campaign-runs/${runId}/progress`),
   runEngagement: (runId: number, days: number) => apiFetch<Record<string, unknown>>(`/reports/runs/${runId}/engagement?days=${days}`),
   campaignsReport: (days = 30) => apiFetch<Record<string, unknown>[]>(`/reports/campaigns?days=${days}`),
