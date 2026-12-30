@@ -234,7 +234,8 @@ export function CampaignForm({
         .map((c) => c.trim())
         .filter(Boolean),
       dnd_list_id: f.dndListId ? Number(f.dndListId) : undefined,
-      cooldown_days: Number(f.cooldownDays) || 7,
+      // Blank means the default of 7; 0 is a valid value and means no cooldown.
+      cooldown_days: f.cooldownDays.trim() === "" || !Number.isFinite(Number(f.cooldownDays)) ? 7 : Math.trunc(Number(f.cooldownDays)),
       cooldown_category: f.cooldownCategory.trim() || undefined,
       message_template: useTemplates ? undefined : f.messageTemplate.trim() || undefined,
       // Not used for sending; kept unchanged so an edit does not alter the approved configuration.
@@ -423,7 +424,7 @@ export function CampaignForm({
               placeholder="AFYACALL_SUBSCRIBER"
             />
             <div className="grid grid-cols-2 gap-4">
-              <Input label="Cooldown days" type="number" min={0} value={f.cooldownDays} onChange={(e) => set("cooldownDays", e.target.value)} />
+              <Input label="Cooldown days" type="number" min={0} max={365} hint="0 = no cooldown" value={f.cooldownDays} onChange={(e) => set("cooldownDays", e.target.value)} />
               <Input label="Cooldown category" value={f.cooldownCategory} onChange={(e) => set("cooldownCategory", e.target.value)} placeholder="optional" />
             </div>
           </div>
