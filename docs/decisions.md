@@ -1812,3 +1812,21 @@ implemented as defaults that the business must confirm before production.
   * When other traffic shares the SMSC, lower a channel with
     `PUT /api/v1/system/channels/{channel}/tps`. The change is audited and
     applies within 30 s. Rate limiting stays centralised and fail-closed.
+
+## Cooldowns are the engine's own (2026-12-30, owner decision)
+
+* **D-CD-1 No legacy cooldowns. Permanent rule; do not reopen.**
+  * The engine is independent. Cooldown logic starts with its own
+    campaigns. Rows in `campaign.cooldown_state` come only from engine runs
+    (`last_campaign_run_id` set).
+  * The 9,164,429 rows imported from the legacy runner's send files
+    (`last_campaign_run_id IS NULL`) were deleted on 2026-12-30. The
+    deletion is recorded in audit_logs as `cooldown.legacy_removed`. The
+    1.29M engine cooldowns were kept.
+  * `app/maintenance/import_legacy_contacts.py` was removed so the history
+    cannot be re-imported.
+  * The rolling 2-per-7-days ledger (`campaign.contact_frequency`) is a
+    separate mandatory safeguard. Its legacy backfill rows were not touched
+    by this decision.
+  * `/bases` shows, per base, the members in cooldown now and when they
+    clear (`GET /bases/cooldown`, refreshed in the background).

@@ -17,6 +17,14 @@ Permanent business rules. Details and history are in `docs/decisions.md`.
 - Keep genuine, verified no-contact preferences and existing exclusions.
 - Do not reopen this decision.
 
+## Cooldowns start with the engine (owner decision, 2026-12-30)
+
+- The engine is independent of the legacy PHP runner. Campaign cooldowns
+  (`campaign.cooldown_state`) come only from the engine's own runs.
+- Legacy contact history is never imported as cooldowns. The legacy
+  importer was removed and its 9.16M imported rows were deleted.
+- Do not reopen this decision.
+
 ## Dispatch safeguards (never weaken)
 
 - At most 2 campaign messages per MSISDN in any rolling 7 days.
