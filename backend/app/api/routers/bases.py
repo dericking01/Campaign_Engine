@@ -8,7 +8,7 @@ from app.core.db import get_db
 from app.core.deps import require_action
 from app.core.permissions import Action
 from app.models.bases import BaseVersion, CampaignBase
-from app.services import audience_estimate
+from app.services import audience_estimate, base_rotation
 
 router = APIRouter(prefix="/bases", tags=["bases"])
 
@@ -76,5 +76,21 @@ def base_zones(base_id: int, db: Session = Depends(get_db)) -> dict:
     campaign form offers zone quotas only for these."""
     try:
         return audience_estimate.base_zones(db, base_id)
+    except audience_estimate.NoCurrentVersion as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+
+
+@router.get("/rotation", dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))])
+def bases_rotation(fresh: bool = False, db: Session = Depends(get_db)) -> dict:
+    """Per base: completed rotations, current rotation progress, customers
+    reserved by a running run, last use and a suggested next base."""
+    return base_rotation.summary(db, use_cache=not fresh)
+
+
+@router.get("/{base_id}/rotation-detail", dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))])
+def base_rotation_detail(base_id: int, category: str = "GENERAL", db: Session = Depends(get_db)) -> dict:
+    """Members already contacted through any base, and in cooldown now."""
+    try:
+        return base_rotation.detail(db, base_id, category=category.strip() or "GENERAL")
     except audience_estimate.NoCurrentVersion as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
