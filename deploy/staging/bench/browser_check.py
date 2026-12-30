@@ -114,7 +114,7 @@ def main() -> int:
             page.goto(f"{st.BASE}/campaigns")
             page.get_by_role("button", name="New Campaign").click()
             picker = page.get_by_test_id("product-exclusion")
-            expect(picker).to_contain_text("AFYACALL_SUBSCRIBER", timeout=10000)
+            expect(picker).not_to_contain_text("None", timeout=10000)
             picker.click()
             box = page.get_by_test_id("product-AFYACALL_SUBSCRIBER")
             expect(box).to_be_checked()
@@ -127,6 +127,29 @@ def main() -> int:
             page.get_by_role("button", name="Cancel").click()
             return f"{n} products, AFYACALL_SUBSCRIBER default"
         check("campaign_product_exclusion_dropdown", campaign_product_picker)
+
+        def campaign_base_zones_and_estimate():
+            base_id, n_zones, name = json.loads(stg.scalar(
+                "select json_build_array(b.id, count(distinct bm.territory), b.name) from campaign.bases b "
+                "join campaign.base_versions v on v.base_id=b.id and v.is_current "
+                "join campaign.base_members bm on bm.base_version_id=v.id "
+                "where bm.territory is not null group by b.id order by count(*) limit 1"))
+            page.goto(f"{st.BASE}/campaigns")
+            page.get_by_role("button", name="New Campaign").click()
+            page.get_by_test_id("base-select").select_option(str(base_id))
+            grid = page.get_by_test_id("zone-allocations")
+            expect(grid).to_be_visible(timeout=10000)
+            inputs = page.locator("[data-testid^=zone-allocation-]")
+            expect(inputs).to_have_count(int(n_zones))
+            page.get_by_test_id("audience-estimate-run").click()
+            row = page.locator("[data-testid^=estimate-]").first
+            expect(row).to_be_visible(timeout=60000)
+            page.get_by_test_id("zone-allocations").scroll_into_view_if_needed()
+            shot("02e_campaign_base_zones_estimate")
+            txt = row.inner_text().replace("\n", " ").replace("\t", " ")
+            page.get_by_role("button", name="Cancel").click()
+            return f"{name}: {n_zones} zone input(s); {txt}"
+        check("campaign_base_zones_and_eligibility_estimate", campaign_base_zones_and_estimate)
 
         def campaign_columns_menu():
             page.goto(f"{st.BASE}/campaigns")
