@@ -287,7 +287,7 @@ export function CampaignDetailPanel({
                 <DescriptionList
                   items={[
                     ["Channels", c.channels.join(", ")],
-                    ["Base", `#${c.base_id}`],
+                    [(c.bases?.length ?? 1) > 1 ? "Bases" : "Base", c.bases?.map((b) => b.name).join(", ") || `#${c.base_id}`],
                     ["Subscriber policy", humanize(c.subscriber_policy ?? "EXCLUDE_SUBSCRIBED")],
                     ["Lifecycle segment", c.lifecycle_segment ? humanize(c.lifecycle_segment) : "Any"],
                     ["Exclusions", c.product_exclusion_codes.join(", ") || "none"],
@@ -296,7 +296,10 @@ export function CampaignDetailPanel({
                     [
                       "Allocation",
                       `${c.zone_quota_mode === "PERCENT" ? `${fmtNumber(c.daily_target)} / day, by %` : "absolute per zone"} · ${c.zone_allocations
-                        .map((a) => `${a.zone_code} ${a.allocation_value}`)
+                        .map((a) => {
+                          const base = (c.bases?.length ?? 1) > 1 ? c.bases?.find((b) => b.id === a.base_id)?.name : undefined;
+                          return `${a.zone_code}${base ? ` (${base})` : ""} ${a.allocation_value}`;
+                        })
                         .join(", ")}`,
                     ],
                     ["Sender", c.sender_id || "channel default"],

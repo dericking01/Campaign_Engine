@@ -53,6 +53,8 @@ export interface CampaignSummary {
 export interface ZoneAllocationInput {
   zone_code: string;
   allocation_value: number;
+  /** The base this quota draws from; omitted = the campaign's base_id. */
+  base_id?: number;
 }
 
 export interface CreateCampaignPayload {
@@ -426,6 +428,9 @@ export interface CampaignDetail extends CampaignSummary {
   message_template: string | null;
   channel_messages: Record<string, string>;
   zone_allocations: ZoneAllocationInput[];
+  /** Every base the campaign draws from (primary base included). */
+  base_ids?: number[];
+  bases?: { id: number; name: string }[];
   approved_by: number | null;
   approved_at: string | null;
   approval_note: string | null;
