@@ -44,6 +44,9 @@ export function Menu({
 }) {
   const id = useId();
   const [open, setOpen] = useState(false);
+  // Fixed to the viewport so a parent with overflow-hidden (a Card around a
+  // short table) cannot clip it; height is capped to the space below.
+  const [pos, setPos] = useState<React.CSSProperties>({});
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -53,15 +56,30 @@ export function Menu({
   useEffect(() => {
     if (!open) return;
     const raf = requestAnimationFrame(() => focusable()[0]?.focus());
+    function place() {
+      const t = triggerRef.current?.getBoundingClientRect();
+      if (!t) return;
+      const top = t.bottom + 8;
+      const maxHeight = Math.max(160, window.innerHeight - top - 16);
+      setPos(align === "end" ? { top, right: window.innerWidth - t.right, maxHeight } : { top, left: t.left, maxHeight });
+    }
+    place();
     function onDoc(e: MouseEvent) {
       if (!menuRef.current?.contains(e.target as Node) && !triggerRef.current?.contains(e.target as Node)) setOpen(false);
     }
+    function onScroll(e: Event) {
+      if (!menuRef.current?.contains(e.target as Node)) place();
+    }
     document.addEventListener("mousedown", onDoc);
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", onScroll, true);
     return () => {
       cancelAnimationFrame(raf);
       document.removeEventListener("mousedown", onDoc);
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", onScroll, true);
     };
-  }, [open]);
+  }, [open, align]);
 
   function close(refocus = true) {
     setOpen(false);
@@ -115,9 +133,10 @@ export function Menu({
           role="menu"
           aria-label={label}
           onKeyDown={onMenuKey}
+          style={pos}
           className={cn(
-            "absolute top-full z-[60] mt-2 min-w-[200px] animate-scale-in rounded-xl border border-line bg-surface-raised p-1.5 shadow-lifted",
-            align === "end" ? "right-0 origin-top-right" : "left-0 origin-top-left"
+            "fixed z-[60] min-w-[200px] animate-scale-in overflow-y-auto overscroll-contain rounded-xl border border-line bg-surface-raised p-1.5 shadow-lifted",
+            align === "end" ? "origin-top-right" : "origin-top-left"
           )}
         >
           {items.map((it, i) => {
