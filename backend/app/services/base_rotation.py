@@ -155,8 +155,7 @@ def detail(db: Session, base_id: int, category: str = "GENERAL") -> dict:
     """Contact history that rotation alone cannot show, because rotation is
     counted per base while bases can share customers: how many of this base's
     members were contacted through any base's rotation (and through other
-    bases only), and how many are in cooldown now (legacy contact history
-    included). Read-only, about 5 to 15 seconds on a large base; cached."""
+    bases only), and how many are in cooldown now. Read-only, about 5 to 15 seconds on a large base; cached."""
     version_id, _ = audience_estimate.current_version(db, base_id)
     key = DETAIL_KEY.format(version_id, category)
     try:
@@ -201,3 +200,83 @@ def detail(db: Session, base_id: int, category: str = "GENERAL") -> dict:
     except Exception as exc:  # noqa: BLE001
         logger.warning("base_rotation.cache_write_failed", error=type(exc).__name__)
     return {**out, "cached": False}
+
+
+# Cooldown per base, for the bases table. One query covers every base (about
+# 7 s in production), so it is served from Redis and refreshed in the
+# background: a fresh copy for COOLDOWN_FRESH_SECONDS, a stale copy that is
+# still shown (and triggers a refresh) for a day.
+COOLDOWN_KEY = "campaign:base_cooldown"
+COOLDOWN_LOCK = "campaign:base_cooldown:refreshing"
+COOLDOWN_FRESH_SECONDS = 300
+COOLDOWN_STALE_SECONDS = 86400
+
+
+def _compute_cooldowns(db: Session) -> dict:
+    started = time.monotonic()
+    audience_estimate._read_only(db)  # noqa: SLF001
+    try:
+        rows = db.execute(text("""
+            WITH cd AS (SELECT customer_msisdn AS m, max(cooldown_until) AS until
+                        FROM campaign.cooldown_state WHERE cooldown_until > now() GROUP BY 1)
+            SELECT v.base_id, count(*) AS in_cooldown, min(cd.until) AS first_clears, max(cd.until) AS all_clear,
+                   count(*) FILTER (WHERE cd.until < now() + interval '1 day') AS clears_24h
+            FROM campaign.base_versions v
+            JOIN campaign.base_members bm ON bm.base_version_id = v.id
+            JOIN cd ON cd.m = bm.customer_msisdn
+            WHERE v.is_current GROUP BY 1
+        """)).all()
+    finally:
+        db.rollback()
+    return {
+        "bases": {str(r.base_id): {
+            "in_cooldown": int(r.in_cooldown), "clears_within_24h": int(r.clears_24h),
+            "first_clears_at": _iso(r.first_clears), "all_clear_at": _iso(r.all_clear),
+        } for r in rows},
+        "computed_at": time.time(),
+        "duration_ms": int((time.monotonic() - started) * 1000),
+    }
+
+
+def refresh_cooldowns() -> dict | None:
+    """Recompute and cache; only one refresh runs at a time."""
+    from app.core.db import SessionLocal
+
+    r = get_redis()
+    if not r.set(COOLDOWN_LOCK, "1", nx=True, ex=180):
+        return None
+    try:
+        with SessionLocal() as db:
+            out = _compute_cooldowns(db)
+        r.set(COOLDOWN_KEY, json.dumps(out), ex=COOLDOWN_STALE_SECONDS)
+        return out
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("base_cooldown.refresh_failed", error=type(exc).__name__)
+        return None
+    finally:
+        r.delete(COOLDOWN_LOCK)
+
+
+def cooldowns(*, fresh: bool = False) -> dict:
+    """Per base (current version): members in an active cooldown (any
+    category), when the first and the last of them clear, and how many clear
+    within 24 hours. Bases with nobody in cooldown are absent."""
+    import threading
+
+    cached = None
+    try:
+        raw = get_redis().get(COOLDOWN_KEY)
+        cached = json.loads(raw) if raw else None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("base_cooldown.cache_read_failed", error=type(exc).__name__)
+    if cached and not fresh:
+        stale = time.time() - cached["computed_at"] > COOLDOWN_FRESH_SECONDS
+        if stale:
+            threading.Thread(target=refresh_cooldowns, daemon=True).start()
+        return {**cached, "cached": True, "stale": stale}
+    out = refresh_cooldowns()
+    if out is None:  # another refresh is running, or it failed
+        if cached:
+            return {**cached, "cached": True, "stale": True}
+        return {"bases": {}, "computed_at": None, "cached": False, "stale": True, "pending": True}
+    return {**out, "cached": False, "stale": False}

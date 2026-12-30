@@ -6,7 +6,7 @@ import { api } from "@/services/api";
 import { errorMessage } from "@/lib/hooks";
 import { fmtDate, fmtDateTime, fmtNumber, fmtPct, relativeTime } from "@/lib/format";
 import { Alert, Badge, Button, Progress, type BadgeTone } from "@/components/ui";
-import type { BaseRotation, BaseRotationDetail, BaseRotationStatus } from "@/types";
+import type { BaseCooldown, BaseRotation, BaseRotationDetail, BaseRotationStatus } from "@/types";
 
 export const STATUS: Record<BaseRotationStatus, { label: string; tone: BadgeTone; help: string }> = {
   FRESH: { label: "Fresh", tone: "success", help: "Never used for a campaign through this base." },
@@ -171,6 +171,32 @@ export function RotationPanel({ r }: { r?: BaseRotation }) {
             <p className="text-[12px] text-ink-muted">Before DND and subscriber exclusions; the campaign form&apos;s eligibility check counts those.</p>
           </div>
         </div>
+      )}
+    </div>
+  );
+}
+
+/** Bases table cell: members in cooldown now and when the last of them clears. */
+export function CooldownCell({ c, members, loading, failed }: { c?: BaseCooldown; members?: number; loading: boolean; failed?: boolean }) {
+  if (!c) {
+    if (failed) return <span className="text-ink-faint">—</span>;
+    if (loading) return <span className="text-ink-faint">…</span>;
+    return <span className="text-success-ink">None</span>;
+  }
+  const share = members ? c.in_cooldown / members : 0;
+  return (
+    <div className="min-w-[170px]" data-testid="cooldown-cell">
+      <div className="flex items-baseline gap-2">
+        <span className="font-medium text-ink" data-tabular>
+          {fmtNumber(c.in_cooldown)}
+        </span>
+        {members ? <span className="text-[12px] text-ink-faint">{fmtPct(share, 0)}</span> : null}
+      </div>
+      {c.all_clear_at && (
+        <p className="text-[12px] text-ink-muted" title={c.first_clears_at ? `First clear ${fmtDateTime(c.first_clears_at)}` : undefined}>
+          until {fmtDateTime(c.all_clear_at)}
+          {c.clears_within_24h > 0 && c.clears_within_24h < c.in_cooldown && ` · ${fmtNumber(c.clears_within_24h)} within 24 h`}
+        </p>
       )}
     </div>
   );

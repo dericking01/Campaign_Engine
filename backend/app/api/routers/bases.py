@@ -87,6 +87,13 @@ def bases_rotation(fresh: bool = False, db: Session = Depends(get_db)) -> dict:
     return base_rotation.summary(db, use_cache=not fresh)
 
 
+@router.get("/cooldown", dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))])
+def bases_cooldown(fresh: bool = False) -> dict:
+    """Per base: members in cooldown now and when they clear. Refreshed in
+    the background every few minutes."""
+    return base_rotation.cooldowns(fresh=fresh)
+
+
 @router.get("/{base_id}/rotation-detail", dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))])
 def base_rotation_detail(base_id: int, category: str = "GENERAL", db: Session = Depends(get_db)) -> dict:
     """Members already contacted through any base, and in cooldown now."""

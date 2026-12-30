@@ -31,6 +31,7 @@ import type {
   AudienceEstimateRequest,
   BaseRotation,
   BaseRotationDetail,
+  BasesCooldown,
   BaseZones,
   CustomerProductStatus,
   DndListSummary,
@@ -382,6 +383,8 @@ export const api = {
   baseZones: (baseId: number) => apiFetch<BaseZones>(`/bases/${baseId}/zones`),
 
   basesRotation: (fresh = false) => apiFetch<{ bases: BaseRotation[]; computed_at: number; cached: boolean }>(`/bases/rotation${fresh ? "?fresh=true" : ""}`),
+
+  basesCooldown: () => apiFetch<BasesCooldown>("/bases/cooldown"),
 
   baseRotationDetail: (baseId: number, category = "GENERAL") =>
     apiFetch<BaseRotationDetail>(`/bases/${baseId}/rotation-detail?category=${encodeURIComponent(category)}`),

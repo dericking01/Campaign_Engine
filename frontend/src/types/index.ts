@@ -143,6 +143,21 @@ export interface BaseRotation {
   suggested_next: boolean;
 }
 
+export interface BaseCooldown {
+  in_cooldown: number;
+  clears_within_24h: number;
+  first_clears_at: string | null;
+  all_clear_at: string | null;
+}
+
+export interface BasesCooldown {
+  bases: Record<string, BaseCooldown>;
+  computed_at: number | null;
+  cached: boolean;
+  stale: boolean;
+  pending?: boolean;
+}
+
 export interface BaseRotationDetail {
   base_id: number;
   base_version_id: number;

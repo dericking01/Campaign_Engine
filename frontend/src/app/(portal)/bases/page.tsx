@@ -4,7 +4,7 @@ import { useState } from "react";
 import { ChevronDown, ChevronRight, Database, Filter, Gauge, RefreshCw, ShieldOff, UserX, Users } from "lucide-react";
 import { api } from "@/services/api";
 import type { BaseRotation, CampaignBaseSummary, EligibilityPreview } from "@/types";
-import { RotationCell, RotationPanel, RotationStatus, STATUS } from "@/features/bases/BaseRotation";
+import { CooldownCell, RotationCell, RotationPanel, RotationStatus, STATUS } from "@/features/bases/BaseRotation";
 import { PageHeader } from "@/components/PageHeader";
 import { BarList } from "@/components/charts/BarList";
 import {
@@ -80,6 +80,9 @@ export default function BasesPage() {
   const bases = useResource(() => api.bases() as Promise<CampaignBaseSummary[]>, []);
   const rotation = useResource(() => api.basesRotation(), []);
   const rot = (id: number): BaseRotation | undefined => rotation.data?.bases.find((r) => r.base_id === id);
+  const cooldown = useResource(() => api.basesCooldown(), [], { intervalMs: 60_000 });
+  const cd = (id: number) => cooldown.data?.bases[String(id)];
+  const cooldownLoading = (cooldown.loading && !cooldown.data) || !!cooldown.data?.pending;
   const [expanded, setExpanded] = useState<number | null>(null);
   const [previewVersionId, setPreviewVersionId] = useState<number | null>(null);
   const [excludedProducts, setExcludedProducts] = useState("AFYACALL_SUBSCRIBER");
@@ -130,6 +133,14 @@ export default function BasesPage() {
       menuLabel: "Usage",
       accessor: (b) => (rot(b.id) ? STATUS[rot(b.id)!.status].label : ""),
       cell: (b) => <RotationStatus r={rot(b.id)} />,
+    },
+    {
+      id: "cooldown",
+      header: "In cooldown until",
+      menuLabel: "Cooldown",
+      align: "left",
+      accessor: (b) => cd(b.id)?.all_clear_at ?? "",
+      cell: (b) => <CooldownCell c={cd(b.id)} members={rot(b.id)?.members} loading={cooldownLoading} failed={!cooldown.data && !!cooldown.error} />,
     },
     {
       id: "last_used",
