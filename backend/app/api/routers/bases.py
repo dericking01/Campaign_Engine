@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -8,6 +8,7 @@ from app.core.db import get_db
 from app.core.deps import require_action
 from app.core.permissions import Action
 from app.models.bases import BaseVersion, CampaignBase
+from app.services import audience_estimate
 
 router = APIRouter(prefix="/bases", tags=["bases"])
 
@@ -50,3 +51,30 @@ def list_base_versions(base_id: int, db: Session = Depends(get_db)) -> list[Base
         .order_by(BaseVersion.id.desc())
         .all()
     )
+
+
+class BaseZoneOut(BaseModel):
+    zone: str
+    members: int
+
+
+class BaseZonesOut(BaseModel):
+    base_id: int
+    base_version_id: int
+    member_count: int | None
+    zones: list[BaseZoneOut]
+    unzoned_members: int
+
+
+@router.get(
+    "/{base_id}/zones",
+    response_model=BaseZonesOut,
+    dependencies=[Depends(require_action(Action.CAMPAIGN_VIEW))],
+)
+def base_zones(base_id: int, db: Session = Depends(get_db)) -> dict:
+    """Zones the base's current version covers, with member counts: the
+    campaign form offers zone quotas only for these."""
+    try:
+        return audience_estimate.base_zones(db, base_id)
+    except audience_estimate.NoCurrentVersion as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
