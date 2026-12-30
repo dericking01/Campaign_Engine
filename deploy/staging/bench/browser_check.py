@@ -177,6 +177,20 @@ def main() -> int:
             return f"{n} column options, all reachable; Created column shown"
         check("campaign_columns_menu_and_created_column", campaign_columns_menu)
 
+        def bases_rotation():
+            page.goto(f"{st.BASE}/bases")
+            cell = page.locator("[data-testid^=rotation-]").first
+            expect(cell).to_be_visible(timeout=15000)
+            first = cell.inner_text().replace("\n", " ")
+            page.get_by_role("button", name="Details").first.click()
+            expect(page.get_by_test_id("rotation-panel")).to_be_visible(timeout=10000)
+            page.get_by_test_id("rotation-detail-run").click()
+            expect(page.get_by_test_id("rotation-detail")).to_be_visible(timeout=60000)
+            detail = page.get_by_test_id("rotation-detail").inner_text().replace("\n", " ")[:160]
+            shot("02f_bases_rotation")
+            return f"{first}; {detail}"
+        check("bases_rotation_column_and_detail", bases_rotation)
+
         def campaign_detail():
             page.goto(f"{st.BASE}/campaigns")
             page.get_by_role("checkbox", name="Show archived").check()
