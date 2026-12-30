@@ -30,13 +30,8 @@ export function ProductExclusionPicker({
     const close = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
     };
-    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
     document.addEventListener("mousedown", close);
-    document.addEventListener("keydown", esc);
-    return () => {
-      document.removeEventListener("mousedown", close);
-      document.removeEventListener("keydown", esc);
-    };
+    return () => document.removeEventListener("mousedown", close);
   }, [open]);
 
   const toggle = (code: string) => onChange(value.includes(code) ? value.filter((c) => c !== code) : [...value, code]);
@@ -50,7 +45,18 @@ export function ProductExclusionPicker({
 
   return (
     <Field id="product-exclusion" label={targeting ? "Target subscribers of" : "Exclude subscribers of"} hint={hint}>
-      <div className="relative" ref={ref}>
+      <div
+        className="relative"
+        ref={ref}
+        onKeyDown={(e) => {
+          // Escape closes only this list, not the campaign drawer around it.
+          if (e.key === "Escape" && open) {
+            e.preventDefault();
+            e.stopPropagation();
+            setOpen(false);
+          }
+        }}
+      >
         <button
           type="button"
           id="product-exclusion"
