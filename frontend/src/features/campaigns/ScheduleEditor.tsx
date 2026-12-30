@@ -11,6 +11,17 @@ import { Alert, Badge, Button, Checkbox, DataTable, Input, Section, Segmented, u
 const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 export const HOURS_OPEN = "08:00";
 export const HOURS_CLOSE = "18:30";
+export const PREPARE_MIN = 0;
+export const PREPARE_MAX = 720;
+
+/** Why a "Prepare (min before)" entry cannot be saved, or null. */
+export function prepareError(raw: string): string | null {
+  if (raw.trim() === "") return "Enter the minutes before the window to prepare (0 to 720).";
+  const n = Number(raw);
+  if (!Number.isInteger(n)) return "Use whole minutes.";
+  if (n < PREPARE_MIN || n > PREPARE_MAX) return `Must be between ${PREPARE_MIN} and ${PREPARE_MAX} minutes (12 hours).`;
+  return null;
+}
 
 function fromDetail(c: CampaignDetail): ScheduleConfig {
   if (c.schedule) {
@@ -35,6 +46,9 @@ export function ScheduleEditor({ c, canConfigure, onChanged }: { c: CampaignDeta
   const confirm = useConfirm();
   const [sched, setSched] = useState<ScheduleConfig>(() => fromDetail(c));
   const [busy, setBusy] = useState<string | null>(null);
+  // Raw text of the prepare field, so an out-of-range entry stays visible
+  // and blocks saving instead of being silently coerced.
+  const [prepareRaw, setPrepareRaw] = useState(() => String(fromDetail(c).prepare_minutes_before));
   const archived = !!c.archived_at;
   const editable = canConfigure && !archived;
 
@@ -42,9 +56,11 @@ export function ScheduleEditor({ c, canConfigure, onChanged }: { c: CampaignDeta
   const savedKey = JSON.stringify(c.schedule);
   useEffect(() => {
     setSched(fromDetail(c));
+    setPrepareRaw(String(fromDetail(c).prepare_minutes_before));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [savedKey, c.id]);
 
+  const prepareInvalid = prepareError(prepareRaw);
   const outside = sched.window_start < HOURS_OPEN || sched.window_end > HOURS_CLOSE || sched.window_end <= sched.window_start;
 
   async function run(name: string, fn: () => Promise<unknown>, ok: string, after?: (r: unknown) => void) {
@@ -143,11 +159,19 @@ export function ScheduleEditor({ c, canConfigure, onChanged }: { c: CampaignDeta
           size="sm"
           label="Prepare (min before)"
           type="number"
-          min={0}
-          max={720}
+          min={PREPARE_MIN}
+          max={PREPARE_MAX}
+          step={1}
+          inputMode="numeric"
           disabled={!editable}
-          value={sched.prepare_minutes_before}
-          onChange={(e) => setSched({ ...sched, prepare_minutes_before: Number(e.target.value) })}
+          value={prepareRaw}
+          error={prepareInvalid ?? undefined}
+          hint={prepareInvalid ? undefined : "0 to 720 minutes. Default 30; 15 to 30 suits large bases."}
+          data-testid="prepare-minutes"
+          onChange={(e) => {
+            setPrepareRaw(e.target.value);
+            if (!prepareError(e.target.value)) setSched({ ...sched, prepare_minutes_before: Number(e.target.value) });
+          }}
         />
       </div>
       {outside && (
@@ -197,7 +221,8 @@ export function ScheduleEditor({ c, canConfigure, onChanged }: { c: CampaignDeta
           <Button
             size="sm"
             loading={busy === "save"}
-            disabled={outside}
+            disabled={outside || !!prepareInvalid}
+            title={prepareInvalid ? `Fix "Prepare (min before)": ${prepareInvalid}` : undefined}
             data-testid="save-schedule"
             onClick={() =>
               run("save", () => api.setSchedule(c.id, sched), "Schedule saved.", (r) => {
