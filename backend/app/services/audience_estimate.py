@@ -68,25 +68,28 @@ def _read_only(db: Session) -> None:
     db.execute(text(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'"))
 
 
-def base_zones(db: Session, base_id: int) -> dict:
+def base_zones(db: Session, base_id: int, *, own_transaction: bool = True) -> dict:
     """Members per zone in the base's current version. Members without a
-    zone are reported as ``unzoned_members``: no zone quota can reach them."""
+    zone are reported as ``unzoned_members``: no zone quota can reach them.
+    With own_transaction=False it runs inside the caller's transaction
+    (no read-only switch, no rollback), for use while saving a campaign."""
     version_id, member_count = current_version(db, base_id)
     key = ZONES_KEY.format(version_id)
     cached = _cache_get(key)
     if cached is not None:
         return cached
-    _read_only(db)
-    try:
-        rows = db.execute(
-            text("""
-                SELECT territory AS zone, count(*) AS members FROM campaign.base_members
-                WHERE base_version_id = :v GROUP BY territory ORDER BY count(*) DESC
-            """),
-            {"v": version_id},
-        ).all()
-    finally:
-        db.rollback()
+    query = text("""
+        SELECT territory AS zone, count(*) AS members FROM campaign.base_members
+        WHERE base_version_id = :v GROUP BY territory ORDER BY count(*) DESC
+    """)
+    if own_transaction:
+        _read_only(db)
+        try:
+            rows = db.execute(query, {"v": version_id}).all()
+        finally:
+            db.rollback()
+    else:
+        rows = db.execute(query, {"v": version_id}).all()
     out = {
         "base_id": base_id,
         "base_version_id": version_id,

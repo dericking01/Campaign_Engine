@@ -63,14 +63,17 @@ class ZoneRotationResult:
         return max(0, self.quota - self.selected)
 
 
-def zone_already_processed(db: Session, campaign_run_id: int, zone: str) -> bool:
+def zone_already_processed(db: Session, campaign_run_id: int, zone: str, base_id: int | None = None) -> bool:
+    """With base_id, only members selected from that base count (a campaign
+    may draw the same zone from several bases)."""
     return bool(
         db.execute(
             text("""
                 SELECT EXISTS (SELECT 1 FROM campaign.audience_members
-                               WHERE campaign_run_id = :run_id AND zone = :zone)
+                               WHERE campaign_run_id = :run_id AND zone = :zone
+                                 AND (CAST(:base_id AS bigint) IS NULL OR base_id = :base_id))
             """),
-            {"run_id": campaign_run_id, "zone": zone},
+            {"run_id": campaign_run_id, "zone": zone, "base_id": base_id},
         ).scalar()
     )
 
@@ -216,8 +219,9 @@ def _select_into(db: Session, *, campaign_run_id: int, base_id: int, base_versio
                 WHERE campaign.rotation_members.state <> 'RESERVED'
                 RETURNING customer_msisdn
             )
-            INSERT INTO campaign.audience_members (campaign_run_id, customer_msisdn, zone, eligible, rotation_cycle)
-            SELECT :run_id, customer_msisdn, :zone, true, :cycle FROM reserved
+            INSERT INTO campaign.audience_members (campaign_run_id, customer_msisdn, zone, base_id, eligible,
+                                                   rotation_cycle)
+            SELECT :run_id, customer_msisdn, :zone, :base_id, true, :cycle FROM reserved
             ON CONFLICT (campaign_run_id, customer_msisdn) DO NOTHING
         """),
         {"run_id": campaign_run_id, "base_id": base_id, "bv": base_version_id, "zone": zone, "cycle": cycle,

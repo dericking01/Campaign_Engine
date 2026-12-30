@@ -47,9 +47,12 @@ def make_campaign(db, base_id: int, quotas: dict[str, int], *, channels=("SMS",)
          "staff": staff},
     ).scalar()
     db.execute(text("INSERT INTO campaign.zone_configs (code, label) VALUES (:z, :z) ON CONFLICT (code) DO NOTHING"),
-               [{"z": z} for z in quotas])
-    db.execute(text("INSERT INTO campaign.campaign_zone_allocations (campaign_id, zone_code, allocation_value) "
-                    "VALUES (:c, :z, :v)"), [{"c": cid, "z": z, "v": v} for z, v in quotas.items()])
+               [{"z": k[0] if isinstance(k, tuple) else k} for k in quotas])
+    # quotas = {zone: n} from base_id, or {(zone, other_base_id): n} for a multi-base campaign.
+    rows = [{"c": cid, "z": k[0] if isinstance(k, tuple) else k, "b": k[1] if isinstance(k, tuple) else base_id,
+             "v": v} for k, v in quotas.items()]
+    db.execute(text("INSERT INTO campaign.campaign_zone_allocations (campaign_id, base_id, zone_code, allocation_value) "
+                    "VALUES (:c, :b, :z, :v)"), rows)
     db.commit()
     if approved:
         approve(db, cid)

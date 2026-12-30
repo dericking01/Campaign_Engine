@@ -43,6 +43,8 @@ class CampaignOut(BaseModel):
 class ZoneAllocationIn(BaseModel):
     zone_code: str
     allocation_value: float
+    # The base this quota draws from; omitted = the campaign's base_id.
+    base_id: int | None = None
 
 
 class CreateCampaignRequest(BaseModel):
@@ -142,7 +144,7 @@ def create_campaign(
     )
     db.add(campaign)
     db.flush()
-    _replace_allocations(db, campaign.id, req.zone_allocations)
+    _replace_allocations(db, campaign.id, req.zone_allocations, req.base_id)
     write_audit_log(
         db,
         actor_id=current_user.id,
@@ -161,11 +163,13 @@ def create_campaign(
     return campaign
 
 
-def _replace_allocations(db: Session, campaign_id: int, allocations: list[ZoneAllocationIn]) -> None:
+def _replace_allocations(db: Session, campaign_id: int, allocations: list[ZoneAllocationIn],
+                         default_base_id: int) -> None:
     db.execute(text("DELETE FROM campaign.campaign_zone_allocations WHERE campaign_id = :c"), {"c": campaign_id})
+    db.flush()
     for alloc in allocations:
-        db.add(CampaignZoneAllocation(campaign_id=campaign_id, zone_code=alloc.zone_code,
-                                      allocation_value=alloc.allocation_value))
+        db.add(CampaignZoneAllocation(campaign_id=campaign_id, base_id=alloc.base_id or default_base_id,
+                                      zone_code=alloc.zone_code, allocation_value=alloc.allocation_value))
     db.flush()
 
 
@@ -227,15 +231,17 @@ def _validate_config(db: Session, req: "CreateCampaignRequest") -> None:
         missing = set(req.product_exclusion_codes) - known
         if missing:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, f"unknown or inactive product exclusion(s): {missing}")
-    base = db.get(CampaignBase, req.base_id)
-    if base is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "base not found")
-    current_version = db.execute(
-        text("SELECT 1 FROM campaign.base_versions WHERE base_id = :id AND is_current"),
-        {"id": req.base_id},
-    ).first()
-    if current_version is None:
-        raise HTTPException(status.HTTP_409_CONFLICT, "base has no committed current version yet")
+    base_ids = sorted({req.base_id} | {a.base_id for a in req.zone_allocations if a.base_id})
+    for bid in base_ids:
+        base = db.get(CampaignBase, bid)
+        if base is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, f"base {bid} not found")
+        current_version = db.execute(
+            text("SELECT 1 FROM campaign.base_versions WHERE base_id = :id AND is_current"),
+            {"id": bid},
+        ).first()
+        if current_version is None:
+            raise HTTPException(status.HTTP_409_CONFLICT, f"base {base.name} has no committed current version yet")
 
     if req.dnd_list_id is not None and db.get(DndList, req.dnd_list_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "dnd list not found")
@@ -253,6 +259,17 @@ def _validate_config(db: Session, req: "CreateCampaignRequest") -> None:
     unknown = {a.zone_code for a in req.zone_allocations} - known_zones
     if unknown:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Unknown or inactive zone code(s): {unknown}")
+    keys = [(a.base_id or req.base_id, a.zone_code) for a in req.zone_allocations]
+    if len(keys) != len(set(keys)):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "each base and zone may have only one quota")
+    if len(base_ids) > 1:
+        # Several bases: every quota must name a zone its base covers.
+        from app.services import audience_estimate
+
+        covered = {bid: {z["zone"] for z in audience_estimate.base_zones(db, bid, own_transaction=False)["zones"]} for bid in base_ids}
+        missing = sorted({f"{zone} (base {bid})" for bid, zone in keys if zone not in covered[bid]})
+        if missing:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, f"the base has no members in: {', '.join(missing)}")
 
     if req.zone_quota_mode == "PERCENT":
         if not req.daily_target or req.daily_target <= 0:
@@ -294,8 +311,8 @@ def campaign_detail(campaign_id: int, db: Session = Depends(get_db)) -> dict:
     from app.services.scheduling import next_planned_dates
 
     c = _campaign_or_404(db, campaign_id)
-    allocs = db.execute(text("SELECT zone_code, allocation_value FROM campaign.campaign_zone_allocations "
-                             "WHERE campaign_id = :c ORDER BY zone_code"), {"c": c.id}).mappings().all()
+    allocs = db.execute(text("SELECT zone_code, allocation_value, base_id FROM campaign.campaign_zone_allocations "
+                             "WHERE campaign_id = :c ORDER BY zone_code, base_id"), {"c": c.id}).mappings().all()
     content_info, content_errors = validate_messages(c.channels, c.message_template, c.channel_messages)
     sched = _schedule_row(db, c.id)
     executions = db.execute(text("""
@@ -309,7 +326,12 @@ def campaign_detail(campaign_id: int, db: Session = Depends(get_db)) -> dict:
         "zone_quota_mode": c.zone_quota_mode, "daily_target": c.daily_target, "status": c.status,
         "message_template": c.message_template, "channel_messages": c.channel_messages or {},
         "priority": c.priority, "sender_id": c.sender_id, "include_staff_notifications": c.include_staff_notifications,
-        "zone_allocations": [{"zone_code": a.zone_code, "allocation_value": float(a.allocation_value)} for a in allocs],
+        "zone_allocations": [{"zone_code": a.zone_code, "allocation_value": float(a.allocation_value),
+                              "base_id": a.base_id} for a in allocs],
+        "base_ids": sorted({c.base_id} | {a.base_id for a in allocs}),
+        "bases": [dict(r) for r in db.execute(
+            text("SELECT id, name FROM campaign.bases WHERE id = ANY(:ids) ORDER BY id = :primary DESC, name"),
+            {"ids": sorted({c.base_id} | {a.base_id for a in allocs}), "primary": c.base_id}).mappings()],
         "approval_status": c.approval_status, "approved_by": c.approved_by, "approved_at": c.approved_at,
         "approval_note": c.approval_note, "automation_enabled": c.automation_enabled, "archived_at": c.archived_at,
         "approval": approval_state(db, c), "active_run_id": active_run_id(db, c.id),
@@ -368,7 +390,7 @@ def update_campaign(
               "ab_config", "series_config"):
         setattr(c, f, getattr(req, f))
     c.channel_messages = req.channel_messages or None
-    _replace_allocations(db, c.id, req.zone_allocations)
+    _replace_allocations(db, c.id, req.zone_allocations, req.base_id)
     reapproval = invalidate_approval_if_changed(db, c)
     write_audit_log(db, actor_id=current_user.id, action="campaign.update", entity_type="campaign",
                     entity_id=str(c.id), old_value=old, new_value={**campaign_config(db, c),
@@ -405,8 +427,9 @@ def duplicate_campaign(
                is_control, series_step, rule FROM campaign.campaign_variants WHERE campaign_id = :old
     """), {"new": copy.id, "old": c.id})
     db.execute(text("""
-        INSERT INTO campaign.campaign_zone_allocations (campaign_id, zone_code, allocation_value)
-        SELECT :new, zone_code, allocation_value FROM campaign.campaign_zone_allocations WHERE campaign_id = :old
+        INSERT INTO campaign.campaign_zone_allocations (campaign_id, base_id, zone_code, allocation_value)
+        SELECT :new, base_id, zone_code, allocation_value FROM campaign.campaign_zone_allocations
+        WHERE campaign_id = :old
     """), {"new": copy.id, "old": c.id})
     write_audit_log(db, actor_id=current_user.id, action="campaign.duplicate", entity_type="campaign",
                     entity_id=str(copy.id), new_value={"source_campaign_id": c.id})

@@ -41,8 +41,8 @@ def campaign_config(db: Session, campaign: Campaign) -> dict:
     """Everything that changes what is sent, to whom or when - the input of
     the approval hash (app.campaigns.content.config_hash)."""
     allocs = db.execute(
-        text("SELECT zone_code, allocation_value FROM campaign.campaign_zone_allocations "
-             "WHERE campaign_id = :c ORDER BY zone_code"), {"c": campaign.id}).all()
+        text("SELECT zone_code, allocation_value, base_id FROM campaign.campaign_zone_allocations "
+             "WHERE campaign_id = :c ORDER BY zone_code, base_id"), {"c": campaign.id}).all()
     sched = db.execute(
         text("""SELECT schedule_type, run_date, weekdays, start_date, end_date, window_start, window_end,
                        timezone, prepare_minutes_before, continue_next_window, catch_up_missed
@@ -57,7 +57,10 @@ def campaign_config(db: Session, campaign: Campaign) -> dict:
         "daily_target": campaign.daily_target, "message_template": campaign.message_template,
         "channel_messages": campaign.channel_messages or {}, "sender_id": campaign.sender_id,
         "include_staff_notifications": campaign.include_staff_notifications,
-        "allocations": [[a.zone_code, float(a.allocation_value)] for a in allocs],
+        # The base joins an entry only when it is not the campaign's own, so
+        # single-base campaigns keep their approval across this change.
+        "allocations": [[a.zone_code, float(a.allocation_value)]
+                        + ([a.base_id] if a.base_id != campaign.base_id else []) for a in allocs],
         "schedule": dict(sched) if sched else None,
     }
     # Strategy keys join the hash only when used, so campaigns approved
@@ -122,32 +125,36 @@ def _current_base_version_id(db: Session, base_id: int) -> int:
     return version.id
 
 
-def _resolve_zone_quotas(campaign: Campaign, allocations: list[CampaignZoneAllocation]) -> dict[str, int]:
-    """PERCENT mode: allocation_value is a percentage of daily_target,
-    rounded down except the last zone (by code, for determinism) absorbs
-    the rounding remainder so quotas sum to exactly daily_target rather
-    than drifting under it. ABSOLUTE mode: allocation_value is already the
-    per-zone row count."""
+QuotaKey = tuple[str, int]  # (zone_code, base_id)
+
+
+def _resolve_zone_quotas(campaign: Campaign, allocations: list[CampaignZoneAllocation]) -> dict[QuotaKey, int]:
+    """Quotas per (zone, base). PERCENT mode: allocation_value is a
+    percentage of daily_target, rounded down except the last allocation (by
+    zone code then base id, for determinism) absorbs the rounding remainder
+    so quotas sum to exactly daily_target rather than drifting under it.
+    ABSOLUTE mode: allocation_value is already the row count."""
     if campaign.zone_quota_mode == "ABSOLUTE":
-        return {a.zone_code: int(a.allocation_value) for a in allocations}
+        return {(a.zone_code, a.base_id): int(a.allocation_value) for a in allocations}
 
     if not campaign.daily_target:
         raise ValueError("daily_target is required when zone_quota_mode is PERCENT")
 
-    ordered = sorted(allocations, key=lambda a: a.zone_code)
-    quotas: dict[str, int] = {}
+    ordered = sorted(allocations, key=lambda a: (a.zone_code, a.base_id))
+    quotas: dict[QuotaKey, int] = {}
     running_total = 0
     for i, alloc in enumerate(ordered):
+        key = (alloc.zone_code, alloc.base_id)
         if i == len(ordered) - 1:
-            quotas[alloc.zone_code] = campaign.daily_target - running_total
+            quotas[key] = campaign.daily_target - running_total
         else:
             share = math.floor(campaign.daily_target * float(alloc.allocation_value) / 100)
-            quotas[alloc.zone_code] = share
+            quotas[key] = share
             running_total += share
     return quotas
 
 
-def scale_quotas(quotas: dict[str, int], target: int) -> dict[str, int]:
+def scale_quotas(quotas: dict, target: int) -> dict:
     """A plan entry's daily_target: the campaign's zone split scaled to the
     target (largest remainder, ties by zone code), summing to exactly it."""
     total = sum(quotas.values())
@@ -235,6 +242,7 @@ def generate_audience(db: Session, campaign_run_id: int) -> None:
     db.commit()
 
     base_version_id = _current_base_version_id(db, campaign.base_id)
+    versions: dict[int, int] = {campaign.base_id: base_version_id}
     allocations = (
         db.query(CampaignZoneAllocation).filter(CampaignZoneAllocation.campaign_id == campaign.id).all()
     )
@@ -249,26 +257,35 @@ def generate_audience(db: Session, campaign_run_id: int) -> None:
         r.code
         for r in db.execute(
             text("SELECT code FROM campaign.zone_configs WHERE code = ANY(:codes) AND NOT is_active"),
-            {"codes": list(quotas)},
+            {"codes": sorted({z for z, _ in quotas})},
         )
     }
+    # Snapshot keys: the zone, or "zone · base" when several bases share it.
+    multi_base = len({b for _, b in quotas}) > 1
+    shared = {z for z, _ in quotas if sum(1 for z2, _ in quotas if z2 == z) > 1}
+    base_names = dict(db.execute(text("SELECT id, name FROM campaign.bases WHERE id = ANY(:ids)"),
+                                 {"ids": sorted({b for _, b in quotas})}).all())
     zones: dict[str, dict] = {}
-    for zone, quota in quotas.items():
+    for (zone, base_id), quota in sorted(quotas.items()):
+        label = f"{zone} · {base_names.get(base_id, base_id)}" if zone in shared else zone
+        tag = {"zone": zone, "base_id": base_id} if multi_base else {}
         if zone in inactive:
             # A deactivated zone is not targeted; recorded, never silent.
-            zones[zone] = {"quota": quota, "selected": 0, "shortfall": quota, "skipped": "ZONE_INACTIVE"}
+            zones[label] = {**tag, "quota": quota, "selected": 0, "shortfall": quota, "skipped": "ZONE_INACTIVE"}
             logger.warning("audience.zone_inactive_skipped", campaign_run_id=campaign_run_id, zone=zone)
             continue
-        if zone_already_processed(db, campaign_run_id, zone):
-            logger.info("audience.zone_already_done", campaign_run_id=campaign_run_id, zone=zone)
+        if zone_already_processed(db, campaign_run_id, zone, base_id if multi_base else None):
+            logger.info("audience.zone_already_done", campaign_run_id=campaign_run_id, zone=zone, base_id=base_id)
             continue
+        if base_id not in versions:
+            versions[base_id] = _current_base_version_id(db, base_id)
         z_started = time.monotonic()
-        run_progress.step(campaign_run_id, "breakdown", zone=zone, quota=quota)
+        run_progress.step(campaign_run_id, "breakdown", zone=label, quota=quota)
         result = rotate_zone(
             db,
             campaign_run_id=campaign_run_id,
-            base_id=campaign.base_id,
-            base_version_id=base_version_id,
+            base_id=base_id,
+            base_version_id=versions[base_id],
             zone=zone,
             quota=quota,
             excluded_product_codes=campaign.product_exclusion_codes,
@@ -277,7 +294,7 @@ def generate_audience(db: Session, campaign_run_id: int) -> None:
             lifecycle_segment=campaign.lifecycle_segment,
         )
         db.commit()
-        zones[zone] = {**result.breakdown, "quota": quota, "selected": result.selected,
+        zones[label] = {**tag, **result.breakdown, "quota": quota, "selected": result.selected,
                        "shortfall": result.shortfall, "cycle": result.cycle_number,
                        "rolled_over": result.rolled_over, "seconds": round(time.monotonic() - z_started, 2)}
 

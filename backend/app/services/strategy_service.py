@@ -355,9 +355,12 @@ def preview(db: Session, campaign) -> dict:
     if not heads:
         return {"total": 0, "by_variant": [], "unmatched": 0, "conflicts": [], "warnings": ["no variants defined"]}
     expr, params = assignment_expr(db, campaign, series_step=1)
-    member_sql = ("SELECT bm.customer_msisdn, bm.territory AS zone FROM campaign.base_members bm "
+    # Every base the campaign draws from; a customer in several counts once.
+    member_sql = ("SELECT DISTINCT ON (bm.customer_msisdn) bm.customer_msisdn, bm.territory AS zone "
+                  "FROM campaign.base_members bm "
                   "JOIN campaign.base_versions v ON v.id = bm.base_version_id AND v.is_current "
-                  "WHERE v.base_id = :base_id")
+                  "WHERE v.base_id = :base_id OR v.base_id IN (SELECT base_id FROM campaign.campaign_zone_allocations "
+                  "WHERE campaign_id = :campaign_id)")
     cte = _attrs_cte(member_sql)
     conflicts, warnings = [], []
     overlap_cols = ""
@@ -371,7 +374,7 @@ def preview(db: Session, campaign) -> dict:
         SELECT k, GROUPING(k) AS g, count(*) AS n{''.join(f', sum(m{i}) AS m{i}' for i in range(len(rules)))}
         {''.join(f', sum(m{i} * m{j}) AS o{i}_{j}' for i in range(len(rules)) for j in range(i + 1, len(rules)))}
         FROM x GROUP BY ROLLUP (k)
-    """), {**params, "base_id": campaign.base_id}).mappings().all()
+    """), {**params, "base_id": campaign.base_id, "campaign_id": campaign.id}).mappings().all()
     total_row = next(r for r in rows if r["g"] == 1)
     by = [{"key": r["k"], "count": r["n"]} for r in rows if r["g"] == 0]
     unmatched = sum(b["count"] for b in by if b["key"] is None)
