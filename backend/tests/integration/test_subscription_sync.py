@@ -45,6 +45,7 @@ def test_generic_and_per_product_projection(db, source):
     assert subscribed(db, "AFYACALL_DOCTOR") == {"255799000003"}
     st = {r["product_code"]: r for r in subs.sync_status(db)}
     assert st["AFYACALL_IVR"]["last_success_at"] is not None and st["AFYACALL_IVR"]["subscribed_count"] == 1
+    assert st["AFYACALL_DOCTOR"]["label"]  # shown in the campaign form's product dropdown
 
 
 def test_unsubscribe_and_failure_keeps_previous_projection(db, source, monkeypatch):

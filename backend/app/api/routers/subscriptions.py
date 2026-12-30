@@ -28,6 +28,7 @@ class SyncResult(BaseModel):
 
 class SyncStatusOut(BaseModel):
     product_code: str
+    label: str
     plan_code_pattern: str | None
     last_success_at: datetime | None
     last_attempt_at: datetime | None

@@ -130,7 +130,7 @@ def _record_failure(db: Session, product_code: str, exc: Exception) -> None:
 def sync_status(db: Session) -> list[dict]:
     rows = db.execute(
         text("""
-            SELECT p.code AS product_code, p.plan_code_pattern, s.last_success_at, s.last_attempt_at, s.last_error,
+            SELECT p.code AS product_code, p.label, p.plan_code_pattern, s.last_success_at, s.last_attempt_at, s.last_error,
                    s.last_duration_ms, s.subscribed_count,
                    EXTRACT(EPOCH FROM now() - s.last_success_at) AS age_seconds
             FROM campaign.customer_products p
