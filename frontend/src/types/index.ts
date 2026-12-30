@@ -105,6 +105,59 @@ export interface AudienceMembersPage {
   offset: number;
 }
 
+export type BaseRotationStatus = "FRESH" | "PARTIAL" | "NEARLY_EXHAUSTED" | "ROTATION_COMPLETE" | "IN_USE" | "NO_MEMBERS";
+
+export interface ZoneRotation {
+  zone: string;
+  members: number;
+  cycle_number: number;
+  completed_rotations: number;
+  cycle_started_at: string | null;
+  eligible_at_cycle_start: number | null;
+  used_this_cycle: number;
+  reserved_now: number;
+  contacted_customers: number;
+  cycle_progress: number;
+  members_used_share: number;
+  rotations: number;
+  last_used_at: string | null;
+}
+
+export interface BaseRotation {
+  base_id: number;
+  name: string;
+  is_active: boolean;
+  base_version_id: number | null;
+  members: number;
+  zones: ZoneRotation[];
+  rotations: number;
+  completed_rotations: number;
+  cycle_progress: number;
+  used_this_cycle: number;
+  members_used_share: number;
+  contacted_customers: number;
+  reserved_now: number;
+  runs: number;
+  last_used_at: string | null;
+  status: BaseRotationStatus;
+  suggested_next: boolean;
+}
+
+export interface BaseRotationDetail {
+  base_id: number;
+  base_version_id: number;
+  cooldown_category: string;
+  members: number;
+  contacted_any_base: number;
+  contacted_via_other_bases: number;
+  in_cooldown: number;
+  cooldown_ending_7d: number;
+  cooldown_clears_by: string | null;
+  untouched: number;
+  computed_at: number;
+  cached: boolean;
+}
+
 export interface BaseZones {
   base_id: number;
   base_version_id: number;

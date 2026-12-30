@@ -29,6 +29,8 @@ import type {
   CurrentUser,
   AudienceEstimate,
   AudienceEstimateRequest,
+  BaseRotation,
+  BaseRotationDetail,
   BaseZones,
   CustomerProductStatus,
   DndListSummary,
@@ -378,6 +380,11 @@ export const api = {
   customerProducts: () => apiFetch<CustomerProductStatus[]>("/subscriptions/status"),
 
   baseZones: (baseId: number) => apiFetch<BaseZones>(`/bases/${baseId}/zones`),
+
+  basesRotation: (fresh = false) => apiFetch<{ bases: BaseRotation[]; computed_at: number; cached: boolean }>(`/bases/rotation${fresh ? "?fresh=true" : ""}`),
+
+  baseRotationDetail: (baseId: number, category = "GENERAL") =>
+    apiFetch<BaseRotationDetail>(`/bases/${baseId}/rotation-detail?category=${encodeURIComponent(category)}`),
 
   audienceEstimate: (req: AudienceEstimateRequest) =>
     apiFetch<AudienceEstimate>("/audience/estimate", {

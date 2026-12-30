@@ -3,7 +3,8 @@
 import { useState } from "react";
 import { ChevronDown, ChevronRight, Database, Filter, Gauge, RefreshCw, ShieldOff, UserX, Users } from "lucide-react";
 import { api } from "@/services/api";
-import type { CampaignBaseSummary, EligibilityPreview } from "@/types";
+import type { BaseRotation, CampaignBaseSummary, EligibilityPreview } from "@/types";
+import { RotationCell, RotationPanel, RotationStatus, STATUS } from "@/features/bases/BaseRotation";
 import { PageHeader } from "@/components/PageHeader";
 import { BarList } from "@/components/charts/BarList";
 import {
@@ -21,7 +22,7 @@ import {
   type Column,
 } from "@/components/ui";
 import { useResource } from "@/lib/hooks";
-import { fmtDateTime, fmtNumber } from "@/lib/format";
+import { fmtDateTime, fmtNumber, relativeTime } from "@/lib/format";
 
 interface BaseVersionItem {
   id: number;
@@ -77,6 +78,8 @@ function VersionsPanel({ baseId, onPreview, activeVersionId }: { baseId: number;
 
 export default function BasesPage() {
   const bases = useResource(() => api.bases() as Promise<CampaignBaseSummary[]>, []);
+  const rotation = useResource(() => api.basesRotation(), []);
+  const rot = (id: number): BaseRotation | undefined => rotation.data?.bases.find((r) => r.base_id === id);
   const [expanded, setExpanded] = useState<number | null>(null);
   const [previewVersionId, setPreviewVersionId] = useState<number | null>(null);
   const [excludedProducts, setExcludedProducts] = useState("AFYACALL_SUBSCRIBER");
@@ -107,7 +110,36 @@ export default function BasesPage() {
       cell: (b) => <span className="font-medium text-ink">{b.name}</span>,
       hideable: false,
     },
-    { id: "description", header: "Description", accessor: (b) => b.description ?? "", cell: (b) => <span className="text-ink-muted">{b.description ?? "—"}</span> },
+    { id: "description", header: "Description", defaultHidden: true, accessor: (b) => b.description ?? "", cell: (b) => <span className="text-ink-muted">{b.description ?? "—"}</span> },
+    {
+      id: "members",
+      header: "Members",
+      align: "right",
+      accessor: (b) => rot(b.id)?.members ?? 0,
+      cell: (b) => <span className="font-medium">{rot(b.id) ? fmtNumber(rot(b.id)?.members) : "—"}</span>,
+    },
+    {
+      id: "rotation",
+      header: "Rotation",
+      accessor: (b) => rot(b.id)?.rotations ?? 0,
+      cell: (b) => <RotationCell r={rot(b.id)} />,
+    },
+    {
+      id: "rotation_status",
+      header: "Usage",
+      menuLabel: "Usage",
+      accessor: (b) => (rot(b.id) ? STATUS[rot(b.id)!.status].label : ""),
+      cell: (b) => <RotationStatus r={rot(b.id)} />,
+    },
+    {
+      id: "last_used",
+      header: "Last used",
+      accessor: (b) => rot(b.id)?.last_used_at ?? "",
+      cell: (b) => {
+        const at = rot(b.id)?.last_used_at;
+        return <span className="whitespace-nowrap text-ink-muted">{at ? relativeTime(at) : "Never"}</span>;
+      },
+    },
     {
       id: "status",
       header: "Status",
@@ -132,7 +164,7 @@ export default function BasesPage() {
           icon={expanded === b.id ? <ChevronDown /> : <ChevronRight />}
           onClick={() => setExpanded(expanded === b.id ? null : b.id)}
         >
-          Versions
+          Details
         </Button>
       ),
     },
@@ -151,7 +183,7 @@ export default function BasesPage() {
     <>
       <PageHeader
         title="Bases"
-        description="Customer base populations and their committed versions. Expand a base to see its versions and run a live eligibility (audience) preview."
+        description="Customer bases, how often each has been rotated, and their versions. Rotation 1.00 means every customer eligible at the start of a rotation has been used once; open Details for zones, overlap with other bases and cooldowns."
       />
 
       <Card padded={false}>
@@ -168,7 +200,15 @@ export default function BasesPage() {
             initialSort={{ id: "name", desc: false }}
             rowClassName={(b) => (expanded === b.id ? "bg-accent-soft/40" : undefined)}
             renderExpanded={(b) =>
-              expanded === b.id ? <VersionsPanel baseId={b.id} onPreview={runPreview} activeVersionId={previewVersionId} /> : null
+              expanded === b.id ? (
+                <div className="space-y-5">
+                  <RotationPanel r={rot(b.id)} />
+                  <div>
+                    <p className="eyebrow mb-2">Versions</p>
+                    <VersionsPanel baseId={b.id} onPreview={runPreview} activeVersionId={previewVersionId} />
+                  </div>
+                </div>
+              ) : null
             }
             empty={
               <EmptyState
