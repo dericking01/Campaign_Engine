@@ -66,6 +66,23 @@ class AudienceEstimateRequest(BaseModel):
     cooldown_category: str | None = None
     subscriber_policy: str = "EXCLUDE_SUBSCRIBED"
     lifecycle_segment: str | None = None
+    # The campaign being edited: its own scheduled run is not counted against it.
+    campaign_id: int | None = None
+
+
+class ZoneClaimOut(BaseModel):
+    campaign_id: int
+    customers: int
+
+
+class UpcomingCampaignOut(BaseModel):
+    campaign_id: int
+    campaign_name: str
+    date: str
+    state: str
+    run_id: int | None
+    approval_status: str
+    customers: int
 
 
 class ZoneEstimateOut(BaseModel):
@@ -80,6 +97,9 @@ class ZoneEstimateOut(BaseModel):
     frequency_cap: int
     rotation_consumed: int
     reusable_after_rotation: int
+    upcoming_claims: int = 0
+    claims: list[ZoneClaimOut] = []
+    claims_approximate: bool = False
     available: int
 
 
@@ -93,6 +113,7 @@ class AudienceEstimateOut(BaseModel):
     subscriber_policy: str
     zones: list[ZoneEstimateOut]
     total_available: int
+    upcoming_campaigns: list[UpcomingCampaignOut] = []
     computed_at: float
     duration_ms: int
     cached: bool
@@ -116,6 +137,7 @@ def estimate_audience(req: AudienceEstimateRequest, db: Session = Depends(get_db
             db, base_id=req.base_id, excluded_product_codes=req.excluded_product_codes,
             cooldown_category=(req.cooldown_category or "").strip() or None,
             subscriber_policy=req.subscriber_policy, lifecycle_segment=req.lifecycle_segment,
+            campaign_id=req.campaign_id,
         )
     except audience_estimate.NoCurrentVersion as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc

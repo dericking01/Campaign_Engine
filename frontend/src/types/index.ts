@@ -193,7 +193,23 @@ export interface ZoneEstimate {
   frequency_cap: number;
   rotation_consumed: number;
   reusable_after_rotation: number;
+  /** Would be eligible now, but another campaign on this base (scheduled, or
+   *  still preparing) is expected to take them first. */
+  upcoming_claims: number;
+  claims: { campaign_id: number; customers: number }[];
+  /** The exact count timed out; upcoming_claims is an upper bound. */
+  claims_approximate: boolean;
   available: number;
+}
+
+export interface UpcomingClaimCampaign {
+  campaign_id: number;
+  campaign_name: string;
+  date: string;
+  state: string;
+  run_id: number | null;
+  approval_status: string;
+  customers: number;
 }
 
 export interface AudienceEstimate {
@@ -206,6 +222,7 @@ export interface AudienceEstimate {
   subscriber_policy: string;
   zones: ZoneEstimate[];
   total_available: number;
+  upcoming_campaigns: UpcomingClaimCampaign[];
   computed_at: number;
   duration_ms: number;
   cached: boolean;
@@ -217,6 +234,8 @@ export interface AudienceEstimateRequest {
   cooldown_category?: string;
   subscriber_policy: string;
   lifecycle_segment?: string | null;
+  /** The campaign being edited: its own scheduled run is not counted against it. */
+  campaign_id?: number;
 }
 
 export interface CustomerProductStatus {

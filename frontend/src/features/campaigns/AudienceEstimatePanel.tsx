@@ -19,7 +19,20 @@ const REASONS: { key: keyof ZoneEstimate; label: string; why: string }[] = [
   { key: "cooldown", label: "Cooldown", why: "still in cooldown from an earlier campaign" },
   { key: "frequency_cap", label: "Frequency cap", why: "already at 2 campaign SMS in the last 7 days" },
   { key: "rotation_consumed", label: "Used this rotation", why: "already selected earlier in this rotation cycle" },
+  {
+    key: "upcoming_claims",
+    label: "Taken by upcoming",
+    why: "expected to go to another campaign on this base that is scheduled or still preparing",
+  },
 ];
+
+const CLAIM_STATE: Record<string, string> = {
+  PREPARING_NOW: "preparing now",
+  PREPARING: "preparing now",
+  WAITING: "scheduled",
+  NEEDS_APPROVAL: "scheduled, awaiting approval",
+  DEFERRED: "scheduled, deferred",
+};
 
 /** "How many customers could a run reach right now?" for the bases and
  *  settings in the campaign form. Runs the audience job's own breakdown per
@@ -71,6 +84,8 @@ export function AudienceEstimatePanel({
   const unzoned = (ests ?? []).reduce((n, e) => n + e.unzoned_members, 0);
   const totalAvailable = rows.reduce((n, z) => n + z.available, 0);
   const totalRequested = rows.reduce((n, z) => n + (requested[z.key] ?? 0), 0);
+  const approximate = rows.some((z) => z.claims_approximate);
+  const upcoming = (ests ?? []).flatMap((e) => (e.upcoming_campaigns ?? []).map((u) => ({ ...u, base_id: e.base_id })));
 
   return (
     <div className="space-y-3" data-testid="audience-estimate">
@@ -164,6 +179,25 @@ export function AudienceEstimatePanel({
                 </Alert>
               );
             })}
+            {upcoming.length > 0 && (
+              <Alert tone="warning" title={`${fmtNumber(upcoming.reduce((n, u) => n + u.customers, 0))} eligible customers are already set aside for other campaigns`}>
+                These campaigns use the same base and have not selected their audience yet, so they hold nobody today. They are expected to
+                take these customers first, and the counts above leave them out:
+                <ul className="mt-1.5 list-disc pl-5">
+                  {upcoming.map((u) => (
+                    <li key={`${u.base_id}:${u.campaign_id}`}>
+                      <span className="font-medium">{u.campaign_name}</span>
+                      {multi ? ` (${baseName(u.base_id)})` : ""}: {fmtNumber(u.customers)} customers, {CLAIM_STATE[u.state] ?? u.state.toLowerCase()} for{" "}
+                      {u.date}
+                    </li>
+                  ))}
+                </ul>
+                <span className="mt-1.5 block">
+                  If this campaign runs before one of them, it gets those customers instead and that campaign gets fewer.
+                  {approximate ? " Some zones were too large to count exactly in time, so their numbers are an upper estimate." : ""}
+                </span>
+              </Alert>
+            )}
             {unzoned > 0 && <Alert tone="info">{fmtNumber(unzoned)} base members have no zone, so no zone quota can reach them.</Alert>}
             <p className="text-[12px] text-ink-faint">
               An estimate, not a reservation: the audience job counts again when the run starts, and every message is checked again just before it is

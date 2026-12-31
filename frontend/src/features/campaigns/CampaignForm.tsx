@@ -234,8 +234,9 @@ export function CampaignForm({
       cooldown_category: f.cooldownCategory.trim() || undefined,
       subscriber_policy: f.subscriberPolicy,
       lifecycle_segment: f.lifecycleSegment || null,
+      campaign_id: editing?.id,
     }),
-    [f.productExclusionCodes, f.cooldownCategory, f.subscriberPolicy, f.lifecycleSegment]
+    [f.productExclusionCodes, f.cooldownCategory, f.subscriberPolicy, f.lifecycleSegment, editing?.id]
   );
   const memberTotal = loadedBases.reduce((n, b) => n + (b.member_count ?? 0), 0);
 

@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.core.logging import get_logger
 from app.redis.client import get_redis
 from app.rotation.engine import zone_breakdown
+from app.services import upcoming_claims
 from app.services.eligibility_service import DEFAULT_COOLDOWN_CATEGORY
 
 logger = get_logger()
@@ -102,17 +103,28 @@ def base_zones(db: Session, base_id: int, *, own_transaction: bool = True) -> di
 
 
 def estimate(db: Session, *, base_id: int, excluded_product_codes: list[str], cooldown_category: str | None,
-             subscriber_policy: str = "EXCLUDE_SUBSCRIBED", lifecycle_segment: str | None = None) -> dict:
+             subscriber_policy: str = "EXCLUDE_SUBSCRIBED", lifecycle_segment: str | None = None,
+             campaign_id: int | None = None) -> dict:
     """Per zone of the base: who a run would skip now, by first matching
     rule, and how many remain. ``reusable_after_rotation`` is the part of
     rotation_consumed that a new rotation cycle frees (the engine starts one
     within the same run when fresh customers run out); members held by
-    another active run stay excluded."""
+    another active run stay excluded. ``upcoming_claims`` are customers who
+    would be available now but whom other campaigns on this base, scheduled
+    or still preparing, are expected to take first (app.services.
+    upcoming_claims); ``campaign_id`` (the campaign being edited) is not
+    counted against itself."""
     zones = base_zones(db, base_id)
     version_id = zones["base_version_id"]
     category = cooldown_category or DEFAULT_COOLDOWN_CATEGORY
     excluded = sorted(set(excluded_product_codes))
-    params = [base_id, version_id, excluded, category, subscriber_policy, lifecycle_segment]
+    _read_only(db)
+    try:
+        claims = upcoming_claims.pending_claims(db, base_id, exclude_campaign_id=campaign_id)
+    finally:
+        db.rollback()
+    params = [base_id, version_id, excluded, category, subscriber_policy, lifecycle_segment,
+              upcoming_claims.fingerprint(claims)]
     key = ESTIMATE_KEY.format(hashlib.sha256(json.dumps(params).encode()).hexdigest()[:32])
     cached = _cache_get(key)
     if cached is not None:
@@ -120,6 +132,7 @@ def estimate(db: Session, *, base_id: int, excluded_product_codes: list[str], co
 
     started = time.monotonic()
     out_zones = []
+    totals: dict[int, int] = {}
     _read_only(db)
     try:
         for z in zones["zones"]:
@@ -136,12 +149,31 @@ def estimate(db: Session, *, base_id: int, excluded_product_codes: list[str], co
                      "WHERE base_id = :b AND zone = :z AND state = 'RESERVED'"),
                 {"b": base_id, "z": zone},
             ).scalar_one() if row["rotation_consumed"] else 0
+            zclaims = [c for c in claims if zone in c["quotas"]] if row["available"] else []
+            approximate = False
+            try:
+                with db.begin_nested():  # a timeout here must not lose the breakdown
+                    taken = upcoming_claims.zone_held(
+                        db, base_id=base_id, base_version_id=version_id, zone=zone, cycle=cycle, excluded=excluded,
+                        category=category, policy=subscriber_policy, segment=lifecycle_segment, claims=zclaims)
+            except Exception as exc:  # noqa: BLE001 - statement timeout on a very large zone
+                logger.warning("audience_estimate.claims_approximated", base_id=base_id, zone=zone,
+                               error=type(exc).__name__)
+                taken = upcoming_claims.approximate_held(int(row["available"]), zclaims, zone)
+                approximate = True
+            for c, n in zip(zclaims, taken):
+                totals[c["campaign_id"]] = totals.get(c["campaign_id"], 0) + n
+            counts = {k: int(v) for k, v in row.items()}
+            counts["upcoming_claims"] = sum(taken)
+            counts["available"] -= counts["upcoming_claims"]
             out_zones.append({
                 "zone": zone,
                 "cycle_number": int(cycle),
-                **{k: int(v) for k, v in row.items()},
+                **counts,
                 # Upper bound: a held member may also match an earlier rule.
                 "reusable_after_rotation": max(0, int(row["rotation_consumed"]) - int(held)),
+                "claims": [{"campaign_id": c["campaign_id"], "customers": n} for c, n in zip(zclaims, taken) if n],
+                "claims_approximate": approximate,
             })
     finally:
         db.rollback()
@@ -155,6 +187,11 @@ def estimate(db: Session, *, base_id: int, excluded_product_codes: list[str], co
         "subscriber_policy": subscriber_policy,
         "zones": out_zones,
         "total_available": sum(z["available"] for z in out_zones),
+        "upcoming_campaigns": [
+            {k: c[k] for k in ("campaign_id", "campaign_name", "date", "state", "run_id", "approval_status")}
+            | {"customers": totals.get(c["campaign_id"], 0)}
+            for c in claims if totals.get(c["campaign_id"])
+        ],
         "computed_at": time.time(),
         "duration_ms": int((time.monotonic() - started) * 1000),
     }
