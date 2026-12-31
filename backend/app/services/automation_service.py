@@ -171,13 +171,16 @@ def _handle_schedule(db: Session, sched: dict, now: datetime) -> None:
     if finished:
         # No due date left. A run paused at window close is either carried
         # on in the following windows (continue_next_window) or stopped;
-        # the schedule completes once no such run remains.
+        # the schedule completes once no run of it is still active (a
+        # resumed carry-over that is RUNNING keeps it open, so it can be
+        # paused and resumed again at the next window).
         carry = db.execute(text("""
-            SELECT id, run_date FROM campaign.campaign_runs
-            WHERE schedule_id = :s AND run_date < :d AND status = 'PAUSED' AND status_reason = :r
+            SELECT id, run_date, status, status_reason FROM campaign.campaign_runs
+            WHERE schedule_id = :s AND run_date < :d AND status = ANY(:act)
             ORDER BY id LIMIT 1
-        """), {"s": sched["id"], "d": today, "r": WINDOW_CLOSED}).mappings().first()
-        if carry is not None and not sched["continue_next_window"]:
+        """), {"s": sched["id"], "d": today, "act": list(cs.ACTIVE_RUN_STATUSES)}).mappings().first()
+        if (carry is not None and not sched["continue_next_window"] and carry["status"] == "PAUSED"
+                and carry["status_reason"] == WINDOW_CLOSED):
             ds.stop_run(db, carry["id"], None)
             record(db, sched, today, "CARRYOVER_STOPPED", carry["id"], detail=f"run of {carry['run_date']}")
             db.commit()

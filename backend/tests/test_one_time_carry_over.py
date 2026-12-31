@@ -43,7 +43,7 @@ class FakeDB:
     def execute(self, stmt, params=None):
         s = str(stmt)
         self.sql.append(s)
-        if "status_reason = :r" in s or "ANY(:s)" in s:
+        if "run_date < :d" in s or "ANY(:s)" in s:
             return _Res(self.carry)
         return _Res()
 
@@ -102,3 +102,10 @@ def test_finished_one_time_without_carry_completes(calls):
     db = FakeDB(None)
     auto._handle_schedule(db, SCHED, at(0, 0, date(2027, 1, 7)))
     assert calls["record"] == ["SCHEDULE_COMPLETED"] and calls["resume"] == calls["stop"] == []
+
+
+def test_running_carry_over_keeps_schedule_open(calls):
+    db = FakeDB({**CARRY, "status": "RUNNING", "status_reason": None})
+    auto._handle_schedule(db, SCHED, at(9, 0, date(2027, 1, 7)))
+    assert "SCHEDULE_COMPLETED" not in calls["record"] and calls["stop"] == [] and calls["resume"] == []
+    assert not any("SET status = 'COMPLETED'" in s for s in db.sql)
