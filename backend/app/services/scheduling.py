@@ -60,6 +60,17 @@ def is_finished(s, today: date) -> bool:
     return end is not None and end < today
 
 
+def carry_over_window_open(s, now: datetime) -> bool:
+    """A finished schedule (no due date left) with continue_next_window keeps
+    its run paused at window close going: the run continues in the
+    schedule's daily window on the following days until it completes."""
+    d = now.astimezone(tz_of(s)).date()
+    if not _g(s, "continue_next_window") or not is_finished(s, d):
+        return False
+    ws, we = window_bounds(s, d)
+    return ws <= now < we
+
+
 def next_planned_dates(s, n: int = 5, from_date: date | None = None) -> list[str]:
     if s is None:
         return []

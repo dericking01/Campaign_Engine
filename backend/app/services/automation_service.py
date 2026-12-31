@@ -103,14 +103,15 @@ def pause_closed_windows(db: Session, now: datetime) -> int:
 
     rows = db.execute(text("""
         SELECT r.id, r.run_date, s.id AS schedule_id, s.campaign_id, s.schedule_type, s.run_date AS s_run_date,
-               s.weekdays, s.month_days, s.start_date, s.end_date, s.window_start, s.window_end, s.timezone
+               s.weekdays, s.month_days, s.start_date, s.end_date, s.window_start, s.window_end, s.timezone,
+               s.continue_next_window
         FROM campaign.campaign_runs r JOIN campaign.schedules s ON s.id = r.schedule_id
         WHERE r.status = 'RUNNING' AND r.trigger = 'SCHEDULE'
     """)).mappings().all()
     n = 0
     for r in rows:
         sched = {**dict(r), "id": r["schedule_id"], "run_date": r["s_run_date"]}
-        if cal.in_window(sched, now):
+        if cal.in_window(sched, now) or cal.carry_over_window_open(sched, now):
             continue
         if pause_run(db, r["id"], None, reason=WINDOW_CLOSED):
             record(db, sched, r["run_date"], "PAUSED_WINDOW_CLOSED", r["id"])
@@ -166,13 +167,29 @@ def _handle_schedule(db: Session, sched: dict, now: datetime) -> None:
     today = now.astimezone(tz).date()
     campaign = db.get(Campaign, sched["campaign_id"])
 
-    if cal.is_finished(sched, today):
-        db.execute(text("UPDATE campaign.schedules SET status = 'COMPLETED', is_active = false, updated_at = now() "
-                        "WHERE id = :id AND status = 'ACTIVE'"), {"id": sched["id"]})
-        record(db, sched, today, "SCHEDULE_COMPLETED")
-        db.commit()
-        return
-    if not cal.is_due(sched, today):
+    finished = cal.is_finished(sched, today)
+    if finished:
+        # No due date left. A run paused at window close is either carried
+        # on in the following windows (continue_next_window) or stopped;
+        # the schedule completes once no such run remains.
+        carry = db.execute(text("""
+            SELECT id, run_date FROM campaign.campaign_runs
+            WHERE schedule_id = :s AND run_date < :d AND status = 'PAUSED' AND status_reason = :r
+            ORDER BY id LIMIT 1
+        """), {"s": sched["id"], "d": today, "r": WINDOW_CLOSED}).mappings().first()
+        if carry is not None and not sched["continue_next_window"]:
+            ds.stop_run(db, carry["id"], None)
+            record(db, sched, today, "CARRYOVER_STOPPED", carry["id"], detail=f"run of {carry['run_date']}")
+            db.commit()
+            carry = None
+        if carry is None:
+            db.execute(text("UPDATE campaign.schedules SET status = 'COMPLETED', is_active = false, "
+                            "updated_at = now() WHERE id = :id AND status = 'ACTIVE'"), {"id": sched["id"]})
+            record(db, sched, today, "SCHEDULE_COMPLETED")
+            db.commit()
+            return
+        # else: fall through; today's window belongs to the carry-over run.
+    elif not cal.is_due(sched, today):
         return
 
     ws, we = cal.window_bounds(sched, today)
@@ -229,6 +246,8 @@ def _handle_schedule(db: Session, sched: dict, now: datetime) -> None:
             record(db, sched, today, "CARRYOVER_STOPPED", active["id"], detail=f"run of {active['run_date']}")
             db.commit()
             active = None
+    if finished:
+        return  # a finished schedule never creates a run
 
     todays = db.execute(text("""
         SELECT id, status FROM campaign.campaign_runs WHERE campaign_id = :c AND run_date = :d
