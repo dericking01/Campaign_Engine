@@ -12,6 +12,8 @@ from app.gateways.kannel import GatewayDetail as D
 from app.gateways.kannel import KannelResult
 from app.services import campaign_service as cs
 from app.services import dispatch_service as ds
+
+from .conftest import feed
 from app.services import eligibility_service as elig
 from app.services import recovery_service as rec
 
@@ -38,6 +40,7 @@ def started_run(db, published, n=10, channels=("SMS",), **kw):
     rid = make_run(db, cid)
     cs.generate_audience(db, rid)
     ds.queue_run_messages(db, rid)
+    feed(db)
     return rid
 
 
@@ -188,6 +191,8 @@ def test_run_start_suppresses_newly_ineligible_with_reasons(db, published):
     assert rows[nums[1]] == ("SUPPRESSED", "ALREADY_SUBSCRIBED")
     assert rows[nums[2]] == ("SUPPRESSED", "COOLDOWN")
     assert {rows[n][0] for n in nums[3:]} == {"QUEUED"}
+    assert not published  # starting queues; the feeder publishes
+    feed(db)
     assert len(published) == 3  # no commands for suppressed messages
 
 
@@ -310,6 +315,9 @@ def test_stranded_queued_republished_only_after_watermark(db, published):
     started_run(db, published, n=2)
     db.execute(text("UPDATE campaign.messages SET updated_at = now() - interval '2 hours'"))
     db.execute(text("UPDATE campaign.campaign_runs SET dispatch_published_at = now() - interval '2 hours'"))
+    # released by the feeder 2 h ago
+    db.execute(text("""UPDATE campaign.dispatch_feeds SET checkpoints = jsonb_build_array(jsonb_build_array(
+                           EXTRACT(EPOCH FROM now() - interval '2 hours')::float8, cursor_id))"""))
     db.commit()
     long_ago = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=3)  # watermark before they were queued
     assert rec.republish_stranded(db, consumed_before={"SMS": long_ago}) == 0  # backlog, not stranded

@@ -156,16 +156,17 @@ def resume_run(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_action(Action.CAMPAIGN_START_STOP)),
 ) -> dict:
-    """PAUSED -> RUNNING, then republishes every still-QUEUED message for
-    this run - continues from where it left off, never restarts. Refused
-    (409) while the subscriber projection the campaign relies on is stale."""
+    """PAUSED -> RUNNING; the dispatch feeder then releases every
+    still-QUEUED message of this run again - continues from where it left
+    off, never restarts. Refused (409) while the subscriber projection the
+    campaign relies on is stale."""
     try:
         published = _resume_run(db, run_id, actor_id=current_user.id)
     except ValueError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     if published < 0:
         raise HTTPException(status.HTTP_409_CONFLICT, "run is not PAUSED")
-    return {"detail": f"Run resumed; {published} queued message(s) republished."}
+    return {"detail": f"Run resumed; {published} queued message(s) will continue sending."}
 
 
 @router.post("/{run_id}/regenerate-audience")

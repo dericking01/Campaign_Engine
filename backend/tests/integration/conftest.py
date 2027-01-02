@@ -58,8 +58,8 @@ def db():
 
 @pytest.fixture
 def published(monkeypatch):
-    """Records bulk dispatch-command publishes instead of talking to Kafka."""
-    from app.services import dispatch_service as ds
+    """Records dispatch-command publishes (the dispatch feeder's) instead of talking to Kafka."""
+    from app.services import dispatch_feed
 
     sent: list[tuple[str, str, dict]] = []
 
@@ -67,5 +67,15 @@ def published(monkeypatch):
         sent.extend(records)
         return len(records)
 
-    monkeypatch.setattr(ds, "publish_batch", fake_publish_batch)
+    monkeypatch.setattr(dispatch_feed, "publish_batch", fake_publish_batch)
     return sent
+
+
+FEED_RATES = {"SMS": 195.0, "IVR": 195.0, "DOCTOR": 195.0}
+
+
+def feed(db, **kw):
+    """One dispatch-feeder pass (releases running runs' commands)."""
+    from app.services import dispatch_feed
+
+    return dispatch_feed.feed_once(db, configured=kw.pop("configured", FEED_RATES), **kw)

@@ -233,50 +233,73 @@ def load_dispatch_candidates(db: Session, campaign_run_id: int, message_ids: lis
 # --- set-based checks (run start / queueing) ------------------------------
 
 
-def suppress_ineligible_created_messages(db: Session, campaign_run_id: int) -> dict[str, int]:
-    """At run start: CREATED messages whose customer became ineligible
-    since audience generation are marked SUPPRESSED with the reason
-    (precedence DND > ALREADY_SUBSCRIBED > COOLDOWN > FREQUENCY_CAP). Staff copies are
-    exempt. Returns counts per reason. Caller commits."""
-    counts: dict[str, int] = {}
-    common = """
-        UPDATE campaign.messages m
-        SET status = 'SUPPRESSED', suppression_reason = :reason, updated_at = now()
-        FROM campaign.campaign_runs r JOIN campaign.campaigns c ON c.id = r.campaign_id
-        WHERE m.campaign_run_id = :rid AND r.id = :rid AND m.status = 'CREATED'
+def suppress_ineligible_at_start(db: Session, campaign_run_id: int, *, status: str = "QUEUED") -> dict[str, int]:
+    """At run start: messages (in ``status``) whose customer became
+    ineligible since audience generation are marked SUPPRESSED with the
+    reason (precedence DND > ALREADY_SUBSCRIBED / NOT_SUBSCRIBED > COOLDOWN
+    > FREQUENCY_CAP). Staff copies are exempt. Returns counts per reason.
+    Caller commits.
+
+    Runs inside the run's initialisation transaction, right after its
+    messages were inserted: the planner's statistics still describe the
+    table without them, and statements over "this run's messages" were
+    planned for a handful of rows (136 s for 1.47M messages, against 17 s
+    with accurate estimates). So the run's distinct customers go into a
+    temporary table first, which is ANALYZEd; each rule is a semi-join
+    against it, and only customers that are suppressed touch messages."""
+    c = db.execute(text("""
+        SELECT c.subscriber_policy, c.product_exclusion_codes, COALESCE(c.cooldown_category, :default_cat) AS cat
+        FROM campaign.campaign_runs r JOIN campaign.campaigns c ON c.id = r.campaign_id WHERE r.id = :rid
+    """), {"rid": campaign_run_id, "default_cat": DEFAULT_COOLDOWN_CATEGORY}).mappings().one()
+    db.execute(text("DROP TABLE IF EXISTS pg_temp.start_customers"))
+    db.execute(text("""
+        CREATE TEMP TABLE start_customers ON COMMIT DROP AS
+        SELECT DISTINCT m.customer_msisdn FROM campaign.messages m
+        WHERE m.campaign_run_id = :rid AND m.status = :st
           AND NOT EXISTS (SELECT 1 FROM campaign.staff_contacts sc
                           WHERE sc.msisdn = m.customer_msisdn AND sc.is_active)
-          AND {predicate}
-    """
-    predicates = {
-        REASON_DND: """EXISTS (SELECT 1 FROM campaign.dnd_records d
-                               WHERE d.customer_msisdn = m.customer_msisdn AND d.is_active)""",
-        REASON_SUBSCRIBED: """c.subscriber_policy <> 'TARGET_ACTIVE_SUBSCRIBERS'
-                              AND EXISTS (SELECT 1 FROM campaign.customer_subscription_state s
-                                      WHERE s.customer_msisdn = m.customer_msisdn AND s.is_subscribed
-                                        AND s.product_code = ANY(c.product_exclusion_codes))""",
-        REASON_NOT_SUBSCRIBED: """c.subscriber_policy = 'TARGET_ACTIVE_SUBSCRIBERS'
-                              AND NOT EXISTS (SELECT 1 FROM campaign.customer_subscription_state s
-                                      WHERE s.customer_msisdn = m.customer_msisdn AND s.is_subscribed
-                                        AND s.product_code = ANY(c.product_exclusion_codes))""",
-        REASON_COOLDOWN: """EXISTS (SELECT 1 FROM campaign.cooldown_state cd
-                                    WHERE cd.customer_msisdn = m.customer_msisdn
-                                      AND cd.campaign_category = COALESCE(c.cooldown_category, :default_cat)
-                                      AND cd.cooldown_until > now()
-                                      AND cd.last_campaign_run_id IS DISTINCT FROM m.campaign_run_id)""",
-        # Set-based: one pass over the ledger instead of a correlated sum per
-        # message. At run start none of this run's messages is claimed yet, so
-        # ignoring the run's own ledger rows matches _AT_CAP_M; the cap is
-        # enforced atomically again when each message is claimed.
-        REASON_FREQUENCY: f"""m.customer_msisdn IN (
+    """), {"rid": campaign_run_id, "st": status})
+    db.execute(text("ANALYZE start_customers"))
+    target_active = c["subscriber_policy"] == "TARGET_ACTIVE_SUBSCRIBERS"
+    subscribed = """EXISTS (SELECT 1 FROM campaign.customer_subscription_state s
+                            WHERE s.customer_msisdn = x.customer_msisdn AND s.is_subscribed
+                              AND s.product_code = ANY(CAST(:codes AS text[])))"""
+    rules = [
+        (REASON_DND, """EXISTS (SELECT 1 FROM campaign.dnd_records d
+                                WHERE d.customer_msisdn = x.customer_msisdn AND d.is_active)"""),
+        (REASON_NOT_SUBSCRIBED, f"NOT {subscribed}") if target_active else (REASON_SUBSCRIBED, subscribed),
+        (REASON_COOLDOWN, """EXISTS (SELECT 1 FROM campaign.cooldown_state cd
+                                     WHERE cd.customer_msisdn = x.customer_msisdn AND cd.campaign_category = :cat
+                                       AND cd.cooldown_until > now()
+                                       AND cd.last_campaign_run_id IS DISTINCT FROM :rid)"""),
+        # Set-based: one pass over the ledger. At run start none of this run's
+        # messages is claimed yet, so ignoring the run's own ledger rows
+        # matches _AT_CAP_M; the cap is enforced atomically again at claim.
+        (REASON_FREQUENCY, f"""x.customer_msisdn IN (
                 SELECT cf.customer_msisdn FROM campaign.contact_frequency cf
                 WHERE {freq.active('cf')} AND cf.campaign_run_id IS DISTINCT FROM :rid
-                GROUP BY cf.customer_msisdn HAVING sum(cf.weight) >= {freq.FREQUENCY_CAP})""",
-    }
-    for reason, pred in predicates.items():
-        n = db.execute(
-            text(common.format(predicate=pred)),
-            {"rid": campaign_run_id, "reason": reason, "default_cat": DEFAULT_COOLDOWN_CATEGORY},
-        ).rowcount
-        counts[reason] = n
+                GROUP BY cf.customer_msisdn HAVING sum(cf.weight) >= {freq.FREQUENCY_CAP})"""),
+    ]
+    db.execute(text("DROP TABLE IF EXISTS pg_temp.start_suppressed"))
+    db.execute(text("CREATE TEMP TABLE start_suppressed (customer_msisdn text PRIMARY KEY, reason text) "
+                    "ON COMMIT DROP"))
+    params = {"rid": campaign_run_id, "codes": list(c["product_exclusion_codes"] or []), "cat": c["cat"]}
+    for reason, pred in rules:  # in precedence order: the first rule that matches wins
+        db.execute(text(f"""
+            INSERT INTO start_suppressed (customer_msisdn, reason)
+            SELECT x.customer_msisdn, :reason FROM start_customers x
+            WHERE {pred}
+            ON CONFLICT DO NOTHING
+        """), {**params, "reason": reason})
+    db.execute(text("ANALYZE start_suppressed"))
+    rows = db.execute(text("""
+        WITH upd AS (
+            UPDATE campaign.messages m SET status = 'SUPPRESSED', suppression_reason = s.reason, updated_at = now()
+            FROM start_suppressed s
+            WHERE m.campaign_run_id = :rid AND m.customer_msisdn = s.customer_msisdn AND m.status = :st
+            RETURNING s.reason
+        ) SELECT reason, count(*) AS n FROM upd GROUP BY reason
+    """), {"rid": campaign_run_id, "st": status}).all()
+    counts = {reason: 0 for reason, _ in rules}
+    counts.update({r.reason: r.n for r in rows})
     return counts

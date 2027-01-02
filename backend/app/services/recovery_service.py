@@ -178,20 +178,30 @@ def republish_stranded(db: Session, *, consumed_before: dict[str, datetime], lim
     """consumed_before[channel] = a time t such that every dispatch command
     published to that channel's topic before t has been consumed and
     committed (computed from Kafka offsets by the caller). A message still
-    QUEUED whose QUEUED state predates t (and the stranded threshold) - in a
-    RUNNING run whose last bulk publish also predates t - had its command
-    consumed or lost without being claimed: publish a new one. Duplicate
-    commands are harmless (claims are CAS)."""
+    QUEUED that the dispatch feeder had released before t (its feed's
+    checkpoints), whose QUEUED state also predates t and the stranded
+    threshold, had its command consumed or lost without being claimed:
+    publish a new one. Messages not yet released are backlog, not
+    stranded. Duplicate commands are harmless (claims are CAS)."""
     total = 0
     for channel, t_s in consumed_before.items():
         n = db.execute(
             text(f"""
-                WITH stranded AS (
-                    SELECT m.id, m.campaign_run_id FROM campaign.campaign_runs r
-                    JOIN campaign.messages m ON m.campaign_run_id = r.id
+                WITH feeds AS (
+                    -- Highest message id each running run had released before t_s
+                    -- (checkpoints are (epoch, cursor) pairs written by the feeder).
+                    SELECT f.campaign_run_id, f.channel,
+                           (SELECT max((e ->> 1)::bigint) FROM jsonb_array_elements(f.checkpoints) e
+                            WHERE (e ->> 0)::float8 < EXTRACT(EPOCH FROM CAST(:t_s AS timestamptz)))
+                             AS released_before
+                    FROM campaign.dispatch_feeds f JOIN campaign.campaign_runs r ON r.id = f.campaign_run_id
                     WHERE r.status = 'RUNNING' AND r.dispatch_published_at IS NOT NULL
-                      AND r.dispatch_published_at < :t_s
-                      AND m.status = 'QUEUED' AND m.channel = :channel
+                      AND r.dispatch_published_at < :t_s AND f.channel = :channel
+                ), stranded AS (
+                    SELECT m.id, m.campaign_run_id FROM feeds f
+                    JOIN campaign.messages m ON m.campaign_run_id = f.campaign_run_id AND m.channel = f.channel
+                    WHERE f.released_before IS NOT NULL
+                      AND m.status = 'QUEUED' AND m.id <= f.released_before
                       AND m.updated_at < LEAST(CAST(:t_s AS timestamptz),
                                               now() - make_interval(secs => :threshold))
                     LIMIT :limit

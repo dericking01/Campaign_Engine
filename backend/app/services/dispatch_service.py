@@ -31,6 +31,7 @@ message is never put back to QUEUED, because it may have been sent.
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -42,7 +43,6 @@ from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.gateways import kannel
 from app.gateways.kannel import DispatchOutcome, GatewayDetail
-from app.kafka.producer import publish_batch
 from app.models.campaigns import Campaign, CampaignRun
 from app.observability import metrics
 from app.services import eligibility_service as elig
@@ -54,7 +54,6 @@ from app.services.outbox import write_event
 settings = get_settings()
 logger = get_logger(component="dispatch_service")
 
-PUBLISH_BATCH_SIZE = 5000
 DEFAULT_MAX_ATTEMPTS = 5
 RUNNABLE_STATUSES = {"READY", "SCHEDULED"}
 CANCELLABLE_MESSAGE_STATUSES = ("CREATED", "QUEUED", "RETRYING")
@@ -154,51 +153,8 @@ def request_run_start(db: Session, campaign_run_id: int, actor_id: int | None = 
         db, actor_id=actor_id, action="campaign_run.start", entity_type="campaign_run", entity_id=str(campaign_run_id)
     )
     db.commit()
+    run_progress.update(campaign_run_id, "waiting_start", start_requested_at=time.time())
     return run
-
-
-def publish_queued_messages(db: Session, campaign_run_id: int) -> int:
-    """(Re)publishes one dispatch command per QUEUED message of the run,
-    keyset-paginated. Every batch must be broker-acknowledged
-    (publish_batch raises otherwise - the caller's retry re-runs this
-    idempotent loop; duplicate commands are harmless because a message is
-    only ever claimed from QUEUED by CAS). Records the completion time in
-    campaign_runs.dispatch_published_at (stranded-QUEUED detection)."""
-    total = 0
-    last_id = 0
-    while True:
-        rows = db.execute(
-            text("""
-                SELECT id, customer_msisdn, channel, message_body, sender_id FROM campaign.messages
-                WHERE campaign_run_id = :run_id AND status = 'QUEUED' AND id > :last_id
-                ORDER BY id
-                LIMIT :limit
-            """),
-            {"run_id": campaign_run_id, "last_id": last_id, "limit": PUBLISH_BATCH_SIZE},
-        ).all()
-        if not rows:
-            break
-        publish_batch(
-            [
-                (
-                    dispatch_topic(r.channel),
-                    r.customer_msisdn,
-                    dispatch_command(r.id, campaign_run_id, r.customer_msisdn, r.channel, r.message_body, r.sender_id),
-                )
-                for r in rows
-            ]
-        )
-        total += len(rows)
-        last_id = rows[-1].id
-        db.commit()  # end the read snapshot between pages (no long-lived transaction)
-        run_progress.update(campaign_run_id, "publish", published=total)
-    db.execute(
-        text("UPDATE campaign.campaign_runs SET dispatch_published_at = now() WHERE id = :id"),
-        {"id": campaign_run_id},
-    )
-    db.commit()
-    metrics.incr("dispatch:commands_published", total)
-    return total
 
 
 def _materialize_messages(db: Session, campaign_run_id: int, campaign) -> None:
@@ -216,7 +172,7 @@ def _materialize_messages(db: Session, campaign_run_id: int, campaign) -> None:
         text("""
             INSERT INTO campaign.messages
                 (campaign_run_id, customer_msisdn, channel, status, message_body, sender_id)
-            SELECT :run_id, am.customer_msisdn, ch.channel, 'CREATED',
+            SELECT :run_id, am.customer_msisdn, ch.channel, 'QUEUED',
                    COALESCE(NULLIF(CAST(:channel_messages AS jsonb) ->> ch.channel, ''), :message_body),
                    COALESCE(:sender_id_override, cc.sender_id)
             FROM campaign.audience_members am
@@ -234,7 +190,7 @@ def _materialize_messages(db: Session, campaign_run_id: int, campaign) -> None:
             text("""
                 INSERT INTO campaign.messages
                     (campaign_run_id, customer_msisdn, channel, status, message_body, sender_id)
-                SELECT :run_id, sc.msisdn, ch.channel, 'CREATED',
+                SELECT :run_id, sc.msisdn, ch.channel, 'QUEUED',
                        COALESCE(NULLIF(CAST(:channel_messages AS jsonb) ->> ch.channel, ''), :message_body),
                        COALESCE(:sender_id_override, cc.sender_id)
                 FROM campaign.staff_contacts sc
@@ -281,7 +237,7 @@ def _materialize_variant_messages(db: Session, run, campaign) -> None:
             INSERT INTO campaign.messages
                 (campaign_run_id, customer_msisdn, channel, status, message_body, sender_id, variant_key,
                  template_version_id)
-            SELECT :run_id, am.customer_msisdn, cv.channel, 'CREATED',
+            SELECT :run_id, am.customer_msisdn, cv.channel, 'QUEUED',
                    replace(cv.body, '{{zone}}', COALESCE(NULLIF(am.zone, ''), cv.variables ->> 'zone', '')),
                    COALESCE(:sender_id_override, cc.sender_id), cv.variant_key, cv.template_version_id
             FROM campaign.audience_members am
@@ -300,7 +256,7 @@ def _materialize_variant_messages(db: Session, run, campaign) -> None:
                 INSERT INTO campaign.messages
                     (campaign_run_id, customer_msisdn, channel, status, message_body, sender_id, variant_key,
                      template_version_id)
-                SELECT DISTINCT ON (sc.msisdn, cv.channel) :run_id, sc.msisdn, cv.channel, 'CREATED',
+                SELECT DISTINCT ON (sc.msisdn, cv.channel) :run_id, sc.msisdn, cv.channel, 'QUEUED',
                        replace(cv.body, '{{zone}}', COALESCE(cv.variables ->> 'zone', '')),
                        COALESCE(:sender_id_override, cc.sender_id), cv.variant_key, cv.template_version_id
                 FROM campaign.staff_contacts sc
@@ -325,28 +281,55 @@ def _snapshot_subscriptions(db: Session, campaign_run_id: int) -> None:
             FROM campaign.messages m
             JOIN campaign.customer_subscription_state s
               ON s.customer_msisdn = m.customer_msisdn AND s.is_subscribed
-            WHERE m.campaign_run_id = :rid AND m.status = 'CREATED'
+            WHERE m.campaign_run_id = :rid AND m.status = 'QUEUED'
             ON CONFLICT DO NOTHING
         """),
         {"rid": campaign_run_id},
     )
 
 
+INIT_STATEMENT_TIMEOUT = "20min"  # bounds a run's initialisation, also one orphaned by a killed worker
+_INIT_LOCK_NS = 0x72756E  # advisory lock namespace ("run"): (namespace, run id)
+
+
 def queue_run_messages(db: Session, campaign_run_id: int) -> int:
-    """Materialises messages for a READY/SCHEDULED run, re-checks
-    eligibility (run-start check: DND/subscriber/cooldown -> SUPPRESSED),
-    moves the rest to QUEUED, marks the run RUNNING and publishes the
-    dispatch commands. Safe to re-run (redelivery of run.start_requested)."""
+    """Initialises a READY/SCHEDULED run for sending: materialises its
+    messages (QUEUED), re-checks eligibility (DND / subscription / cooldown
+    / frequency cap -> SUPPRESSED), snapshots subscriptions, creates its
+    dispatch feeds and marks it RUNNING - all in ONE transaction, so a
+    crash leaves nothing behind and the redelivered event starts over.
+    The dispatch feeder then releases the messages in fair windows
+    (app.services.dispatch_feed); nothing is published here.
+
+    Concurrency (several scheduler workers): the run is initialised under a
+    per-run advisory transaction lock - a second worker that receives the
+    same event (duplicate delivery, rebalance, restart) finds it taken and
+    retries later, by which time the run is RUNNING and it only verifies.
+    The final step moves the run to RUNNING only from READY/SCHEDULED: a run
+    cancelled meanwhile is never overwritten (everything rolls back).
+    Returns the number of messages queued."""
+    got = db.execute(text("SELECT pg_try_advisory_xact_lock(:ns, :id)"),
+                     {"ns": _INIT_LOCK_NS, "id": campaign_run_id}).scalar()
+    if not got:
+        db.rollback()
+        from app.redis.locks import LockNotAcquired
+        raise LockNotAcquired(f"campaign_run {campaign_run_id} is being initialised by another worker")
     run = db.get(CampaignRun, campaign_run_id)
     if run is None:
         raise ValueError(f"campaign_run {campaign_run_id} not found")
-    if run.status == "RUNNING":
-        logger.info("dispatch.run_already_running", campaign_run_id=campaign_run_id)
-        published = publish_queued_messages(db, campaign_run_id)
-        check_and_complete_run(db, campaign_run_id, force=True)
-        return published
+    db.refresh(run)
+    if run.status in ("RUNNING", "PAUSED"):
+        # Redelivered event for an initialised run: make sure its feeds exist.
+        from app.services import dispatch_feed
+        dispatch_feed.ensure_feeds(db, campaign_run_id)
+        db.commit()
+        logger.info("dispatch.run_already_initialised", campaign_run_id=campaign_run_id, status=run.status)
+        if run.status == "RUNNING":
+            check_and_complete_run(db, campaign_run_id, force=True)
+        return 0
     if run.status not in RUNNABLE_STATUSES:
         logger.info("dispatch.skip_not_runnable", campaign_run_id=campaign_run_id, status=run.status)
+        db.rollback()
         return 0
 
     campaign = db.get(Campaign, run.campaign_id)
@@ -365,50 +348,51 @@ def queue_run_messages(db: Session, campaign_run_id: int) -> int:
         metrics.incr("eligibility:projection_stale_refusals")
         return 0
 
+    t0 = time.monotonic()
+    db.execute(text(f"SET LOCAL statement_timeout = '{INIT_STATEMENT_TIMEOUT}'"))
+    db.execute(text("SELECT set_config('application_name', :n, true)"), {"n": run_progress.APP_NAME.format(run.id)})
     run_progress.step(campaign_run_id, "materialize")
     if _has_variants(db, campaign.id):
         _materialize_variant_messages(db, run, campaign)
     else:
         _materialize_messages(db, campaign_run_id, campaign)
+    # (variant assignment sets its own shorter timeout; the remaining steps get this one)
+    db.execute(text(f"SET LOCAL statement_timeout = '{INIT_STATEMENT_TIMEOUT}'"))
 
     run_progress.step(campaign_run_id, "eligibility")
-    suppressed = elig.suppress_ineligible_created_messages(db, campaign_run_id)
+    suppressed = elig.suppress_ineligible_at_start(db, campaign_run_id, status="QUEUED")
     run_progress.step(campaign_run_id, "subscriptions")
     _snapshot_subscriptions(db, campaign_run_id)
-    run_progress.step(campaign_run_id, "queue")
 
-    db.execute(
-        text("""
-            UPDATE campaign.messages SET status = 'QUEUED', updated_at = now()
-            WHERE campaign_run_id = :run_id AND status = 'CREATED'
-        """),
-        {"run_id": campaign_run_id},
-    )
-    db.execute(
+    from app.services import dispatch_feed
+    dispatch_feed.ensure_feeds(db, campaign_run_id)
+    moved = db.execute(
         text("""
             UPDATE campaign.campaign_runs
-            SET status = 'RUNNING', started_at = COALESCE(started_at, now()), status_reason = NULL,
-                updated_at = now()
-            WHERE id = :run_id
+            SET status = 'RUNNING', started_at = COALESCE(started_at, clock_timestamp()), status_reason = NULL,
+                dispatch_published_at = clock_timestamp(), updated_at = clock_timestamp()
+            WHERE id = :run_id AND status IN ('READY', 'SCHEDULED')
         """),
         {"run_id": campaign_run_id},
-    )
+    ).rowcount
+    if not moved:
+        db.rollback()
+        logger.warning("dispatch.init_abandoned_status_changed", campaign_run_id=campaign_run_id)
+        return 0
+    queued = db.execute(text("SELECT count(*) FROM campaign.messages WHERE campaign_run_id = :r AND status = 'QUEUED'"),
+                        {"r": campaign_run_id}).scalar()
     db.commit()
+    secs = round(time.monotonic() - t0, 1)
     if any(suppressed.values()):
         logger.info("dispatch.run_start_suppressed", campaign_run_id=campaign_run_id, **suppressed)
         metrics.incr("dispatch:suppressed_at_start", sum(suppressed.values()))
-
-    queued = db.execute(text("SELECT count(*) FROM campaign.messages WHERE campaign_run_id = :r AND status = 'QUEUED'"),
-                        {"r": campaign_run_id}).scalar()
-    run_progress.step(campaign_run_id, "publish", published=0, total=queued, suppressed=sum(suppressed.values()))
-    published = publish_queued_messages(db, campaign_run_id)
-    run_progress.end(campaign_run_id, "publish", published=published, total=queued)
-    run_progress.step(campaign_run_id, "sending")
-    logger.info("dispatch.run_queued", campaign_run_id=campaign_run_id, published=published)
+    run_progress.step(campaign_run_id, "sending", queued=queued, suppressed=sum(suppressed.values()),
+                      init_seconds=secs)
+    logger.info("dispatch.run_initialised", campaign_run_id=campaign_run_id, queued=queued, seconds=secs)
     # Zero-eligible / fully-suppressed runs have nothing to dispatch and must
     # still complete (D-8).
     check_and_complete_run(db, campaign_run_id, force=True)
-    return published
+    return queued
 
 
 # ===========================================================================
@@ -438,9 +422,10 @@ def pause_run(db: Session, campaign_run_id: int, actor_id: int | None = None, re
 
 
 def resume_run(db: Session, campaign_run_id: int, actor_id: int | None = None) -> int:
-    """PAUSED -> RUNNING, then republishes every still-QUEUED message
-    (commands consumed during the pause were no-ops). Returns the count
-    republished, or -1 if the run was not PAUSED."""
+    """PAUSED -> RUNNING; the dispatch feeder then releases every
+    still-QUEUED message again (commands consumed during the pause were
+    no-ops). Returns the number of queued messages, or -1 if the run was
+    not PAUSED."""
     run = db.get(CampaignRun, campaign_run_id)
     if run is None or run.status != "PAUSED":
         return -1
@@ -465,10 +450,13 @@ def resume_run(db: Session, campaign_run_id: int, actor_id: int | None = None) -
     write_audit_log(
         db, actor_id=actor_id, action="campaign_run.resume", entity_type="campaign_run", entity_id=str(campaign_run_id)
     )
+    from app.services import dispatch_feed
+    dispatch_feed.reset_feeds(db, campaign_run_id)  # the feeder releases its queued messages again
+    queued = db.execute(text("SELECT count(*) FROM campaign.messages WHERE campaign_run_id = :r AND status = 'QUEUED'"),
+                        {"r": campaign_run_id}).scalar()
     db.commit()
-    published = publish_queued_messages(db, campaign_run_id)
     check_and_complete_run(db, campaign_run_id, force=True)
-    return published
+    return queued
 
 
 def stop_run(db: Session, campaign_run_id: int, actor_id: int | None = None) -> bool:
