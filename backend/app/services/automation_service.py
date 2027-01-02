@@ -111,7 +111,7 @@ def pause_closed_windows(db: Session, now: datetime) -> int:
     n = 0
     for r in rows:
         sched = {**dict(r), "id": r["schedule_id"], "run_date": r["s_run_date"]}
-        if cal.in_window(sched, now) or cal.carry_over_window_open(sched, now):
+        if cal.run_window_open(sched, now):
             continue
         if pause_run(db, r["id"], None, reason=WINDOW_CLOSED):
             record(db, sched, r["run_date"], "PAUSED_WINDOW_CLOSED", r["id"])

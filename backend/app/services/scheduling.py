@@ -71,6 +71,31 @@ def carry_over_window_open(s, now: datetime) -> bool:
     return ws <= now < we
 
 
+def run_window_open(s, now: datetime) -> bool:
+    """May a run of this schedule send at ``now``? Its own window on a due
+    date, or the daily carry-over window once the schedule has finished.
+    The window-close pauser and the start/resume guard both use this, so a
+    start or resume that is accepted is never paused again moments later."""
+    return in_window(s, now) or carry_over_window_open(s, now)
+
+
+def next_window_start(s, now: datetime) -> datetime | None:
+    """When a run of this schedule may next send, if ever (None: finished
+    and not carried over). Mirrors run_window_open."""
+    d0 = now.astimezone(tz_of(s)).date()
+    for i in range(400):
+        d = d0 + timedelta(days=i)
+        if is_finished(s, d):
+            if not _g(s, "continue_next_window"):
+                return None
+        elif not is_due(s, d):
+            continue
+        ws = window_bounds(s, d)[0]
+        if now < ws:
+            return ws
+    return None
+
+
 def next_planned_dates(s, n: int = 5, from_date: date | None = None) -> list[str]:
     if s is None:
         return []

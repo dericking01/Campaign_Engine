@@ -95,6 +95,37 @@ def _assert_campaign_hours(db: Session) -> None:
         raise CampaignNotRunnable(campaign_hours.CLOSED_REASON)
 
 
+def _assert_schedule_window(db: Session, run: CampaignRun, verb: str) -> None:
+    """A scheduled run sends only inside its schedule's window (the window
+    pauser would pause it again within one tick), so a start or resume
+    outside it is refused with when it will happen by itself."""
+    if run.trigger != "SCHEDULE" or run.schedule_id is None:
+        return
+    from app.services import scheduling as cal
+    from app.services.campaign_service import CampaignNotRunnable
+    from app.services.settings_service import automation_now
+
+    s = db.execute(text("""
+        SELECT schedule_type, run_date, weekdays, month_days, start_date, end_date, window_start, window_end,
+               timezone, continue_next_window FROM campaign.schedules WHERE id = :id"""),
+        {"id": run.schedule_id}).mappings().first()
+    if s is None:
+        return
+    now = automation_now(db)
+    if cal.run_window_open(s, now):
+        return
+    window = f"{s['window_start']:%H:%M}-{s['window_end']:%H:%M}"
+    nxt = cal.next_window_start(s, now)
+    if nxt is None:
+        when = ("Its schedule has ended and 'Continue next window' is off, so it will not "
+                f"{verb} by itself.")
+    else:
+        local = nxt.astimezone(cal.tz_of(s))
+        day = "today" if local.date() == now.astimezone(cal.tz_of(s)).date() else f"on {local:%a %d %b}"
+        when = f"It will {verb} automatically at {local:%H:%M} {day}."
+    raise CampaignNotRunnable(f"This run follows its schedule, which sends only {window}. {when}")
+
+
 def request_run_start(db: Session, campaign_run_id: int, actor_id: int | None = None) -> CampaignRun:
     run = db.get(CampaignRun, campaign_run_id)
     if run is None:
@@ -105,6 +136,7 @@ def request_run_start(db: Session, campaign_run_id: int, actor_id: int | None = 
     from app.services.campaign_service import assert_runnable
     assert_runnable(db, campaign)  # approved and unchanged since approval (raises CampaignNotRunnable)
     _assert_campaign_hours(db)
+    _assert_schedule_window(db, run, "start")
     stale = elig.projection_freshness(db, list(campaign.product_exclusion_codes or []))
     if stale:
         raise ValueError(str(elig.ProjectionStale(stale)) + " - run a subscriber sync first")
@@ -416,6 +448,7 @@ def resume_run(db: Session, campaign_run_id: int, actor_id: int | None = None) -
     from app.services.campaign_service import assert_runnable
     assert_runnable(db, campaign)  # approved and unchanged since approval (raises CampaignNotRunnable)
     _assert_campaign_hours(db)
+    _assert_schedule_window(db, run, "resume")
     stale = elig.projection_freshness(db, list(campaign.product_exclusion_codes or []))
     if stale:
         raise ValueError(str(elig.ProjectionStale(stale)) + " - run a subscriber sync first")
