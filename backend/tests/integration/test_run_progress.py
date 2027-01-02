@@ -35,10 +35,11 @@ def test_steps_are_recorded_in_order_and_reported(db, published):
     out = rp.read(db, rid)
     db.rollback()
     states = {s["key"]: s["state"] for s in out["steps"]}
-    assert all(states[k] == "done" for k in ("materialize", "eligibility", "subscriptions", "queue", "publish"))
+    assert all(states[k] == "done" for k in ("materialize", "eligibility", "subscriptions"))
     assert states["sending"] == "active" and out["messages"] == 5
-    pub = next(s for s in out["steps"] if s["key"] == "publish")
-    assert pub["detail"]["published"] == 5 and pub["detail"]["total"] == 5
+    sending = next(s for s in out["steps"] if s["key"] == "sending")
+    assert sending["detail"]["queued"] == 5 and sending["detail"]["init_seconds"] >= 0
+    assert out["dispatch"]["remaining"] == 5
 
 
 def test_progress_is_inferred_without_recorded_steps_and_endpoint_answers(db):

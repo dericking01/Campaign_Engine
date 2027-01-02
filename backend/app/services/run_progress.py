@@ -36,8 +36,6 @@ STEPS: list[tuple[str, str]] = [
     ("materialize", "Creating messages"),
     ("eligibility", "Re-checking eligibility before sending"),
     ("subscriptions", "Recording subscription status"),
-    ("queue", "Queueing messages"),
-    ("publish", "Handing messages to the dispatchers"),
     ("sending", "Sending"),
 ]
 LABELS = dict(STEPS)
@@ -102,8 +100,10 @@ _QUERY_STEPS = (
     ("INSERT INTO campaign.audience_snapshots", "snapshot"),
     ("INSERT INTO campaign.messages", "materialize"),
     ("UPDATE campaign.messages m", "eligibility"),
+    ("CREATE TEMP TABLE start_customers", "eligibility"),
+    ("INSERT INTO start_suppressed", "eligibility"),
+    ("WITH upd AS", "eligibility"),
     ("INSERT INTO campaign.contact_subscriptions", "subscriptions"),
-    ("UPDATE campaign.messages SET status = 'QUEUED'", "queue"),
 )
 
 
@@ -113,8 +113,8 @@ APP_NAME = "campaign-run:{}"  # application_name of a run's audience zone transa
 def _active_run_query(db, run_id: int) -> dict | None:
     """The longest-running audience or queueing statement of this run in the
     database right now, if any. Zone transactions carry the run in
-    application_name (several audience workers may prepare runs at once);
-    untagged statements (the single scheduler worker) still count."""
+    application_name (several audience and scheduler workers work on runs
+    at once); untagged statements still count."""
     rows = db.execute(text("""
         SELECT ltrim(query, E' \n\t') AS q, EXTRACT(EPOCH FROM now() - query_start) AS secs, wait_event_type
         FROM pg_stat_activity
@@ -122,7 +122,8 @@ def _active_run_query(db, run_id: int) -> dict | None:
           AND (application_name = :app OR application_name NOT LIKE 'campaign-run:%')
           AND (query LIKE '%campaign.base_members%' OR query LIKE '%campaign.rotation_members%'
                OR query LIKE '%campaign.audience_snapshots%' OR query LIKE '%campaign.messages%'
-               OR query LIKE '%campaign.contact_subscriptions%')
+               OR query LIKE '%campaign.contact_subscriptions%' OR query LIKE '%start_customers%'
+               OR query LIKE '%start_suppressed%')
         ORDER BY query_start
     """), {"app": APP_NAME.format(run_id)}).all()
     for r in rows:
@@ -207,7 +208,7 @@ def read(db, run_id: int) -> dict | None:
         elif not live and not any(s["state"] == "active" for s in steps):
             by_key["breakdown"]["state"] = "active"
     elif status in ("READY", "SCHEDULED"):
-        if live and live["step"] in ("materialize", "eligibility", "subscriptions", "queue") \
+        if live and live["step"] in ("materialize", "eligibility", "subscriptions") \
                 and not any(s["state"] == "active" and ORDER[s["key"]] > ORDER["waiting_start"] for s in steps):
             # Queueing has started (the scheduler worker holds one transaction until RUNNING).
             mark_done_before(live["step"])
@@ -219,18 +220,12 @@ def read(db, run_id: int) -> dict | None:
             mark_done_before("waiting_start")
             if by_key["waiting_start"]["state"] == "pending":
                 by_key["waiting_start"]["state"] = "active"
-    elif status in ("RUNNING", "PAUSED", "COMPLETED"):
-        mark_done_before("publish" if run["dispatch_published_at"] is None else "sending")
-        if run["dispatch_published_at"] is None and by_key["publish"]["state"] == "pending":
-            by_key["publish"]["state"] = "active"
-        elif run["dispatch_published_at"] is not None:
-            by_key["publish"]["state"] = "done"
-        by_key["sending"]["state"] = "done" if status == "COMPLETED" else "active"
-        by_key["sending"]["detail"] = {"done": sent_or_done, "total": total_msgs, "by_status": counts}
+    elif status in ("RUNNING", "PAUSED", "COMPLETED", "CANCELLED"):
+        mark_done_before("sending")
+        by_key["sending"]["state"] = "active" if status in ("RUNNING", "PAUSED") else "done"
+        by_key["sending"]["detail"] = {**by_key["sending"]["detail"], "done": sent_or_done, "total": total_msgs,
+                                       "by_status": counts}
 
-    pub = by_key["publish"]
-    if pub["state"] == "active" and pub["detail"].get("total"):
-        pub["pct"] = round(100 * pub["detail"].get("published", 0) / pub["detail"]["total"], 1)
     if total_msgs:
         by_key["sending"]["pct"] = round(100 * sent_or_done / total_msgs, 1)
 
@@ -252,5 +247,75 @@ def read(db, run_id: int) -> dict | None:
         "audience_build_estimate": _estimate_generation_seconds(db, run["base_members"])
         if status in ("PENDING", "AUDIENCE_GENERATING") else None,
         "recorded": bool(recorded),
+        "dispatch": _dispatch_view(db, run, counts, recorded, live, now),
         "updated_at": now,
     }
+
+
+def _sending_blocked_reason(db) -> str | None:
+    from app.services import campaign_hours
+    from app.services.settings_service import get_setting
+
+    try:
+        if not bool(get_setting(db, "dispatch_enabled", False)):
+            return "Sending is switched off (dispatch kill switch)."
+    except Exception:  # noqa: BLE001
+        return "The dispatch switch cannot be read."
+    if not campaign_hours.is_open(db):
+        return campaign_hours.CLOSED_REASON
+    return None
+
+
+def _dispatch_view(db, run, counts: dict, recorded: dict, live, now: float) -> dict:
+    """Where the run stands and why, with its share of the channel and its
+    actual sending rate (fair dispatch: app.services.dispatch_feed)."""
+    from app.services import dispatch_feed, run_rates
+
+    status = run["status"]
+    queued = counts.get("QUEUED", 0) + counts.get("RETRYING", 0)
+    view: dict = {"state": status.lower(), "reason": None, "tps": None, "share_tps": None, "capacity_tps": None,
+                  "runs_sharing": None, "outstanding": None, "remaining": queued, "eta_seconds": None,
+                  "waiting_seconds": None}
+    waiting = recorded.get("waiting_start") or {}
+    if status in ("PENDING", "AUDIENCE_GENERATING"):
+        view["state"] = "preparing"
+    elif status in ("READY", "SCHEDULED"):
+        requested = waiting.get("start_requested_at")
+        init_started = (recorded.get("materialize") or {}).get("started_at")
+        if live or (init_started and init_started >= (requested or 0)):
+            view["state"] = "initialising"
+        elif requested:
+            view.update(state="waiting_worker", waiting_seconds=round(now - requested, 1),
+                        reason="Start requested; waiting for a free scheduler worker.")
+        else:
+            view.update(state="waiting_schedule", reason=run["status_reason"])
+    elif status == "PAUSED":
+        view["reason"] = run["status_reason"] or "Paused."
+    elif status == "RUNNING":
+        view["state"] = "dispatching"
+        view["tps"] = run_rates.run_tps(run["id"])
+        st = dispatch_feed.read_state()
+        mine = None
+        if st:
+            for ch in st.get("channels", {}).values():
+                r = ch.get("runs", {}).get(str(run["id"]))
+                if r is not None:
+                    mine = (ch, r)
+                    break
+        if mine:
+            ch, r = mine
+            view.update(share_tps=ch.get("share_tps"), capacity_tps=ch.get("capacity_tps"),
+                        runs_sharing=ch.get("runs_sharing"), outstanding=r.get("outstanding"))
+        blocked = _sending_blocked_reason(db)
+        if blocked:
+            view.update(state="blocked", reason=blocked)
+        elif st is None or now - float(st.get("ts", 0)) > 20:
+            view.update(state="blocked", reason="The dispatch feeder is not running; nothing new is released.")
+        elif queued and not (view["tps"] or 0) and (recorded.get("sending") or {}).get("started_at", now) < now - 60:
+            view["reason"] = "Messages are queued but none were sent in the last 30 s."
+        rate = view["tps"] or 0
+        if queued and rate > 0.5:
+            view["eta_seconds"] = round(queued / rate)
+        elif queued and view["share_tps"]:
+            view["eta_seconds"] = round(queued / view["share_tps"])
+    return view

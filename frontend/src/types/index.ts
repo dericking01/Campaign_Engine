@@ -1179,5 +1179,23 @@ export interface RunProgress {
   audience_build_seconds: number | null;
   audience_build_estimate: { seconds: number; based_on_runs: number } | null;
   recorded: boolean;
+  dispatch: RunDispatchView;
   updated_at: number;
+}
+
+/** Where a run stands in dispatch and why (fair dispatch shares each
+ * channel equally between its running runs). */
+export interface RunDispatchView {
+  state:
+    | "preparing" | "waiting_schedule" | "waiting_worker" | "initialising" | "dispatching" | "blocked"
+    | "paused" | "completed" | "cancelled" | "failed" | string;
+  reason: string | null;
+  tps: number | null;
+  share_tps: number | null;
+  capacity_tps: number | null;
+  runs_sharing: number | null;
+  outstanding: number | null;
+  remaining: number;
+  eta_seconds: number | null;
+  waiting_seconds: number | null;
 }

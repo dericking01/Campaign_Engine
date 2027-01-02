@@ -6,7 +6,7 @@ import { api } from "@/services/api";
 import { useResource } from "@/lib/hooks";
 import { fmtDuration, fmtNumber } from "@/lib/format";
 import { cn } from "@/lib/cn";
-import type { RunProgress, RunProgressStep } from "@/types";
+import type { RunDispatchView, RunProgress, RunProgressStep } from "@/types";
 import { Badge, Progress, Section } from "@/components/ui";
 
 const LIVE_STATUSES = ["PENDING", "AUDIENCE_GENERATING", "READY", "SCHEDULED", "RUNNING", "PAUSED"];
@@ -37,7 +37,67 @@ function stepDetail(s: RunProgressStep, p: RunProgress): string | null {
   if (s.key === "snapshot" && p.audience != null) return `${fmtNumber(p.audience)} selected`;
   if (s.key === "publish" && d.total != null) return `${fmtNumber(Number(d.published ?? 0))} of ${fmtNumber(Number(d.total))}`;
   if (s.key === "sending" && d.total != null) return `${fmtNumber(Number(d.done ?? 0))} of ${fmtNumber(Number(d.total))} processed`;
+  if (s.key === "sending" && d.queued != null) return `${fmtNumber(Number(d.queued))} queued${d.init_seconds != null ? ` · initialised in ${fmtDuration(Number(d.init_seconds))}` : ""}`;
   return null;
+}
+
+const DISPATCH_STATE: Record<string, { label: string; tone: "info" | "success" | "warning" | "neutral" | "danger" }> = {
+  preparing: { label: "Preparing audience", tone: "info" },
+  waiting_schedule: { label: "Waiting for its start", tone: "neutral" },
+  waiting_worker: { label: "Waiting for a worker", tone: "warning" },
+  initialising: { label: "Initialising", tone: "info" },
+  dispatching: { label: "Dispatching", tone: "success" },
+  blocked: { label: "Blocked", tone: "danger" },
+  paused: { label: "Paused", tone: "warning" },
+  completed: { label: "Completed", tone: "neutral" },
+  cancelled: { label: "Cancelled", tone: "neutral" },
+};
+
+const COUNT_LABELS: [string, string][] = [
+  ["QUEUED", "Queued"], ["SUBMITTING", "Submitting"], ["RETRYING", "Retrying"], ["SENT", "Sent"],
+  ["SUPPRESSED", "Suppressed"], ["FAILED_UNCONFIRMED", "Unconfirmed"], ["DEAD", "Failed"], ["CANCELLED", "Cancelled"],
+];
+
+function tps(v: number | null | undefined): string {
+  return v == null ? "-" : `${fmtNumber(v, v < 10 ? 1 : 0)} TPS`;
+}
+
+/** Dispatch state, share of the channel, actual rate and finish estimate. */
+function DispatchSummary({ d, counts }: { d: RunDispatchView; counts?: Record<string, number> }) {
+  const st = DISPATCH_STATE[d.state] ?? { label: d.state, tone: "neutral" as const };
+  const dispatching = d.state === "dispatching" || d.state === "blocked";
+  return (
+    <div className="space-y-2 rounded-lg border border-line bg-surface-sunken/40 p-3" data-testid="dispatch-summary">
+      <div className="flex flex-wrap items-center gap-2 text-[13px]">
+        <Badge dot tone={st.tone}>{st.label}</Badge>
+        {d.waiting_seconds != null && (
+          <span className="text-ink-muted" data-tabular>for {clock(d.waiting_seconds)}</span>
+        )}
+        {d.reason && <span className="text-ink-muted">{d.reason}</span>}
+      </div>
+      {dispatching && (
+        <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-[12px] sm:grid-cols-4" data-tabular>
+          <div><dt className="text-ink-faint">Sending now</dt><dd className="text-ink">{tps(d.tps)}</dd></div>
+          <div>
+            <dt className="text-ink-faint">Fair share</dt>
+            <dd className="text-ink">
+              {tps(d.share_tps)}
+              {d.capacity_tps != null && d.runs_sharing != null && (
+                <span className="text-ink-muted"> of {tps(d.capacity_tps)} · {d.runs_sharing} run{d.runs_sharing === 1 ? "" : "s"}</span>
+              )}
+            </dd>
+          </div>
+          <div><dt className="text-ink-faint">Remaining</dt><dd className="text-ink">{fmtNumber(d.remaining)}</dd></div>
+          <div><dt className="text-ink-faint">Finishes in</dt><dd className="text-ink">{d.eta_seconds != null ? `~${fmtDuration(d.eta_seconds)}` : "-"}</dd></div>
+        </dl>
+      )}
+      {counts && Object.keys(counts).length > 0 && (
+        <p className="text-[12px] text-ink-muted" data-tabular>
+          {COUNT_LABELS.filter(([k]) => counts[k]).map(([k, l]) => `${l} ${fmtNumber(counts[k])}`).join(" · ")}
+        </p>
+      )}
+    </div>
+  );
 }
 
 /** Live step-by-step view of a run's preparation (audience build, message
@@ -80,6 +140,13 @@ export function RunPreparationProgress({ runId, status }: { runId: number; statu
             </span>
           )}
         </div>
+
+        {p.dispatch && (
+          <DispatchSummary
+            d={p.dispatch}
+            counts={(p.steps.find((s) => s.key === "sending")?.detail as { by_status?: Record<string, number> } | undefined)?.by_status}
+          />
+        )}
 
         {active && (active.pct != null ? (
           <Progress value={active.pct} label={active.label} />
