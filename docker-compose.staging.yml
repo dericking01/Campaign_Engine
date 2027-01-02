@@ -224,6 +224,7 @@ services:
   worker-audience:
     <<: *worker-defaults
     environment: { WORKER_TYPE: audience }
+    scale: 3
     mem_limit: 1g
   worker-rotation:
     <<: *worker-defaults
@@ -274,6 +275,7 @@ services:
   worker-scheduler:
     <<: *worker-defaults
     environment: { WORKER_TYPE: scheduler }
+    scale: 3
   worker-dispatch-feeder:
     <<: *worker-defaults
     environment: { WORKER_TYPE: dispatch-feeder }

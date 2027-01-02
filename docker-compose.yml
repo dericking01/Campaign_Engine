@@ -233,6 +233,12 @@ services:
     <<: *worker-defaults
     environment:
       WORKER_TYPE: scheduler
+    # Runs initialise concurrently (campaign.audience.events has 6 partitions,
+    # keyed by run). A run is initialised under a per-run advisory lock and
+    # moves to RUNNING only from READY/SCHEDULED, so a redelivered or
+    # rebalanced start event can never initialise it twice.
+    deploy:
+      replicas: 3
 
   worker-dispatch-feeder:
     <<: *worker-defaults
