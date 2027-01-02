@@ -11,7 +11,7 @@ from app.core.config import get_settings
 from app.core.db import SessionLocal
 from app.core.logging import configure_logging, get_logger
 from app.services.dispatch_service import queue_run_messages
-from app.workers.runtime import ReliableConsumer, install_signal_handlers
+from app.workers.runtime import ConcurrentConsumer, install_signal_handlers
 
 settings = get_settings()
 configure_logging(settings.environment)
@@ -37,8 +37,10 @@ def handle_event(event: dict, _msg=None) -> None:
 def run() -> None:
     install_signal_handlers()
     # Materialising + publishing millions of commands can take a while.
-    ReliableConsumer(worker_type="scheduler", topics=[TOPIC], group_id=GROUP_ID, handler=handle_event,
-                     max_poll_interval_ms=3_600_000).run()
+    # Up to two runs at once per replica (three replicas): a run whose event
+    # lands on a busy worker's partition no longer waits for that worker's run.
+    ConcurrentConsumer(worker_type="scheduler", topics=[TOPIC], group_id=GROUP_ID, handler=handle_event,
+                       concurrency=settings.run_worker_concurrency, max_poll_interval_ms=3_600_000).run()
 
 
 if __name__ == "__main__":

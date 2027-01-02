@@ -381,3 +381,183 @@ class ReliableConsumer:
             logger.info("consumer.stopped", worker_type=self.worker_type)
         if self.exit_code:
             raise SystemExit(self.exit_code)
+
+
+class ConcurrentConsumer(ReliableConsumer):
+    """ReliableConsumer that handles up to ``concurrency`` records at once,
+    for long, independent units of work (a run's audience build or
+    initialisation). With one record at a time, a run whose event landed on
+    a partition owned by a busy worker waited for that worker's current run
+    however many replicas there were (148 s in staging for a 100k run
+    behind a 2.5M one).
+
+    Offsets: per partition, only up to the lowest record still in progress
+    is committed, so a crash or rebalance redelivers every unfinished
+    record (handlers are idempotent and guarded: a duplicate of a record in
+    progress elsewhere backs off until it finishes, then only verifies).
+    Retry semantics per record are those of ReliableConsumer: outages are
+    retried indefinitely with backoff, other failures a bounded number of
+    times, then dead-lettered. While all slots are busy, partitions are
+    paused and polling continues, so the consumer stays in the group."""
+
+    def __init__(self, *, concurrency: int = 2, **kw):
+        super().__init__(**kw)
+        self.concurrency = max(1, concurrency)
+        from concurrent.futures import ThreadPoolExecutor
+        self.pool = ThreadPoolExecutor(max_workers=self.concurrency, thread_name_prefix=f"{self.worker_type}-work")
+        self._lock = threading.Lock()
+        self._inflight: dict[tuple[str, int], dict[int, bool]] = {}  # tp -> {offset: done}
+        self._active: dict[int, dict] = {}  # offset key -> info (heartbeat)
+        self._paused_all = False
+
+    def _on_revoke(self, consumer, partitions):
+        super()._on_revoke(consumer, partitions)
+        with self._lock:
+            for p in partitions:
+                self._inflight.pop((p.topic, p.partition), None)  # never commit for a lost partition
+
+    def _handle_in_thread(self, msg) -> None:
+        tp = (msg.topic(), msg.partition())
+        try:
+            event = json.loads(msg.value())
+        except (ValueError, TypeError) as exc:
+            event = {"raw": (msg.value() or b"")[:2000].decode("utf-8", "replace")}
+            self._dead_letter_with_retry(msg, event, exc, 1)
+            return self._done(tp, msg.offset())
+        payload = event.get("payload") if isinstance(event, dict) else None
+        info = {"event_type": str(event.get("event_type", ""))[:60] if isinstance(event, dict) else "",
+                "campaign_run_id": payload.get("campaign_run_id") if isinstance(payload, dict) else None,
+                "since": int(time.time())}
+        with self._lock:
+            self._active[id(msg)] = info
+        attempt = infra_attempt = 0
+        try:
+            while not shutdown_requested():
+                if tp in self._revoked:
+                    return  # the new owner re-processes it
+                attempt += 1
+                try:
+                    self.handler(event, msg)
+                    return self._done(tp, msg.offset())
+                except Exception as exc:  # noqa: BLE001 - classified below
+                    if is_infrastructure_error(exc):
+                        infra_attempt += 1
+                        attempt -= 1
+                        delay = backoff_delay(infra_attempt, cap=30.0)
+                        metrics.incr(f"consumer:{self.worker_type}:infra_retries")
+                        logger.warning("consumer.infrastructure_error", worker_type=self.worker_type,
+                                       error_type=type(exc).__name__, error=str(exc)[:300], retry_in_s=round(delay, 1))
+                    elif attempt >= self.max_attempts:
+                        self._dead_letter_with_retry(msg, event, exc, attempt)
+                        return self._done(tp, msg.offset())
+                    else:
+                        delay = backoff_delay(attempt, base=1.0, cap=15.0)
+                        metrics.incr(f"consumer:{self.worker_type}:retries")
+                        logger.warning("consumer.handler_failed", worker_type=self.worker_type, attempt=attempt,
+                                       error_type=type(exc).__name__, error=str(exc)[:300], retry_in_s=round(delay, 1))
+                    sleep_interruptible(delay)
+        finally:
+            with self._lock:
+                self._active.pop(id(msg), None)
+
+    def _dead_letter_with_retry(self, msg, event, exc, attempts) -> None:
+        n = 0
+        while not shutdown_requested():
+            n += 1
+            try:
+                self._dead_letter(msg, event, exc, attempts)
+                return
+            except Exception as dlq_exc:  # noqa: BLE001 - DLQ unavailable = infrastructure
+                logger.error("consumer.dlq_publish_failed", error=str(dlq_exc)[:200])
+                sleep_interruptible(backoff_delay(n))
+
+    def _done(self, tp, offset: int) -> None:
+        with self._lock:
+            part = self._inflight.get(tp)
+            if part is not None and offset in part:
+                part[offset] = True
+
+    def _commit_ready(self) -> None:
+        """Commits, per partition, past every leading finished record."""
+        commits = []
+        with self._lock:
+            for (topic, p), offs in self._inflight.items():
+                upto = None
+                for off in sorted(offs):
+                    if not offs[off]:
+                        break
+                    upto = off
+                if upto is not None:
+                    for off in [o for o in offs if o <= upto]:
+                        del offs[off]
+                    commits.append(TopicPartition(topic, p, upto + 1))
+        if commits:
+            try:
+                self.consumer.commit(offsets=commits, asynchronous=False)
+            except KafkaException as exc:
+                logger.warning("consumer.commit_failed", error=str(exc)[:200])
+
+    def _busy_count(self) -> int:
+        with self._lock:
+            return sum(1 for offs in self._inflight.values() for done in offs.values() if not done)
+
+    def _beat(self) -> None:
+        with self._lock:
+            active = list(self._active.values())
+        if active:
+            self.hb.beat(force=True, state="busy", in_progress=len(active),
+                         runs=[a["campaign_run_id"] for a in active],
+                         busy_seconds=int(time.time() - min(a["since"] for a in active)))
+        else:
+            self.hb.extra.pop("runs", None)
+            self.hb.beat(state="idle", in_progress=0)
+
+    def run(self, on_idle: Callable[[], None] | None = None) -> None:
+        self.consumer.subscribe(self.topics, on_assign=self._on_assign, on_revoke=self._on_revoke)
+        logger.info("consumer.start", worker_type=self.worker_type, topics=self.topics, group=self.group_id,
+                    concurrency=self.concurrency)
+        last_beat = 0.0
+        try:
+            while not shutdown_requested():
+                if time.time() - last_beat >= self.hb.every:
+                    self._beat()
+                    last_beat = time.time()
+                busy = self._busy_count()
+                if busy >= self.concurrency and not self._paused_all:
+                    self.consumer.pause(self.consumer.assignment())
+                    self._paused_all = True
+                elif busy < self.concurrency and self._paused_all:
+                    self.consumer.resume(self.consumer.assignment())
+                    self._paused_all = False
+                reason = self.watchdog.check(paused=self._paused_all)
+                if reason:
+                    self.exit_code = WATCHDOG_EXIT_CODE
+                    break
+                msg = self.consumer.poll(0.5)
+                self._commit_ready()
+                if msg is None or msg.error():
+                    if msg is not None:
+                        logger.error("consumer.consume_error", worker_type=self.worker_type, error=str(msg.error()))
+                    continue
+                self.watchdog.progressed()
+                if self._paused_all:
+                    # Delivered from a partition assigned after the pause: rewind, never skip.
+                    self.consumer.seek(TopicPartition(msg.topic(), msg.partition(), msg.offset()))
+                    self.consumer.pause(self.consumer.assignment())
+                    continue
+                tp = (msg.topic(), msg.partition())
+                with self._lock:
+                    self._inflight.setdefault(tp, {})[msg.offset()] = False
+                self.pool.submit(self._handle_in_thread, msg)
+        finally:
+            # Let work in progress finish (its offsets are committed below);
+            # what does not finish is redelivered to the next owner.
+            self.pool.shutdown(wait=True)
+            self._commit_ready()
+            try:
+                self.consumer.close()
+            except Exception:  # noqa: BLE001
+                pass
+            logger.info("consumer.stopped", worker_type=self.worker_type)
+        if self.exit_code:
+            raise SystemExit(self.exit_code)

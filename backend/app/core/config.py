@@ -72,6 +72,8 @@ class Settings(BaseSettings):
     # --- Dispatch / recovery (Phase 2) ---
     dispatch_concurrency: int = 8  # in-flight gateway requests per dispatch worker process
     dispatch_batch_size: int = 200  # Kafka records fetched per batch
+    # Runs a scheduler / audience replica prepares or initialises at once (x3 replicas).
+    run_worker_concurrency: int = 2
     dispatch_ratelimit_max_wait_seconds: float = 5.0
     # A rate-limit slot is discarded (and a new one reserved) when the worker
     # wakes more than this after it - keeps every 1-second window at the
