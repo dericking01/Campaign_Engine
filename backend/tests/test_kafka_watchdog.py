@@ -36,7 +36,7 @@ class FakeRedis:
 
 
 def _wd(c, **kw):
-    return wd.ConsumerWatchdog(c, "test", check_interval=0, redis_client=FakeRedis(), **kw)
+    return wd.ConsumerWatchdog(c, "test", check_interval=0, redis_client=FakeRedis(), offsets_client=c, **kw)
 
 
 def test_idle_consumer_never_triggers():

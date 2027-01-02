@@ -42,7 +42,7 @@ BUDGET_WINDOW_S = 3600
 
 class ConsumerWatchdog:
     def __init__(self, consumer, worker_type: str, *, check_interval: float = CHECK_INTERVAL_S,
-                 stall_seconds: float = STALL_S, redis_client=None):
+                 stall_seconds: float = STALL_S, redis_client=None, offsets_client=None):
         self.consumer = consumer
         self.worker_type = worker_type
         self.check_interval = check_interval
@@ -52,6 +52,7 @@ class ConsumerWatchdog:
         self._last_progress = time.monotonic()
         self._highs: dict[tuple[str, int], int] = {}
         self._lag_since: float | None = None
+        self._probe = offsets_client
 
     def progressed(self) -> None:
         """Call whenever a record was received."""
@@ -74,6 +75,24 @@ class ConsumerWatchdog:
             return n <= RESTART_BUDGET
         except Exception:  # noqa: BLE001 - Redis down: allow the restart (it is the safe direction)
             return True
+
+    def _offsets_client(self):
+        """End offsets are read through a separate, idle client: on the
+        working consumer each request waits behind that consumer's pending
+        fetch (up to fetch.wait.max.ms), so checking 12 partitions stalled
+        a single-replica dispatch worker for about 5 s every minute once
+        backlogs became small. The probe never subscribes or commits."""
+        if self._probe is None:
+            try:
+                from confluent_kafka import Consumer
+
+                from app.core.config import get_settings
+                self._probe = Consumer({"bootstrap.servers": get_settings().kafka_bootstrap_servers,
+                                        "group.id": f"watchdog-probe-{self.worker_type}",
+                                        "enable.auto.commit": False})
+            except Exception:  # noqa: BLE001 - fall back to the working consumer
+                return self.consumer
+        return self._probe
 
     def diagnose(self, *, paused: bool = False) -> str | None:
         """Returns a reason when the consumer is broken, else None. Pure
@@ -98,9 +117,10 @@ class ConsumerWatchdog:
         for tp in assigned:
             k = (tp.topic, tp.partition)
             try:
-                low, high = self.consumer.get_watermark_offsets(TopicPartition(tp.topic, tp.partition), timeout=5,
-                                                               cached=False)
+                low, high = self._offsets_client().get_watermark_offsets(
+                    TopicPartition(tp.topic, tp.partition), timeout=5, cached=False)
             except Exception:  # noqa: BLE001 - broker unreachable: librdkafka reconnects by itself
+                self._reset_probe()
                 return None
             prev = self._highs.get(k)
             self._highs[k] = high
@@ -123,6 +143,14 @@ class ConsumerWatchdog:
         if idle_for >= self.stall_seconds:
             return f"lag {lag} with no record received for {int(idle_for)} s"
         return None
+
+    def _reset_probe(self) -> None:
+        probe, self._probe = self._probe, None
+        if probe is not None and probe is not self.consumer:
+            try:
+                probe.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def check(self, *, paused: bool = False) -> str | None:
         """Rate-limited diagnose(). Returns a reason when the worker should
