@@ -119,6 +119,45 @@ class Heartbeat:
             logger.warning("worker.heartbeat_failed", worker_type=self.worker_type)
 
 
+    def busy(self, **info):
+        """Context manager for one unit of work that may block for minutes
+        (a run's audience build or initialisation is a few long SQL
+        statements). A daemon thread keeps beating with state=busy, when
+        the work began and what it is, so a busy worker is never taken for
+        a frozen one; state returns to idle afterwards. A worker whose busy
+        period outlives every statement timeout is stalled - visible as a
+        large busy_seconds."""
+        import contextlib
+
+        @contextlib.contextmanager
+        def _cm():
+            done = threading.Event()
+            since = time.time()
+            beaten = []
+
+            def loop() -> None:
+                # Quick units of work never beat from here (no Redis traffic per record).
+                wait = min(self.every, 3.0)
+                while not done.wait(wait):
+                    beaten.append(1)
+                    self.beat(force=True, state="busy", busy_since=int(since),
+                              busy_seconds=int(time.time() - since), **info)
+                    wait = self.every
+
+            t = threading.Thread(target=loop, name=f"heartbeat-busy-{self.worker_type}", daemon=True)
+            t.start()
+            try:
+                yield
+            finally:
+                done.set()
+                t.join(timeout=2)
+                for k in (*info, "busy_since", "busy_seconds"):
+                    self.extra.pop(k, None)
+                if beaten:
+                    self.beat(force=True, state="idle", last_work_seconds=round(time.time() - since, 1))
+
+        return _cm()
+
     def start_background(self) -> None:
         """Beats from a daemon thread for workers whose unit of work can
         legitimately block for many minutes (ingestion of a 17M-row file is
@@ -200,6 +239,7 @@ class ReliableConsumer:
         tp = TopicPartition(msg.topic(), msg.partition())
         self.consumer.pause([tp])
         deadline = time.time() + seconds
+        self.hb.beat(force=True, state="backoff", retry_in_s=round(seconds, 1))
         try:
             while time.time() < deadline and not shutdown_requested():
                 self.hb.beat()
@@ -253,7 +293,12 @@ class ReliableConsumer:
         while not shutdown_requested():
             attempt += 1
             try:
-                self.handler(event, msg)
+                payload = event.get("payload") if isinstance(event, dict) else None
+                with self.hb.busy(event_type=str(event.get("event_type", ""))[:60] if isinstance(event, dict) else "",
+                                  campaign_run_id=(payload or {}).get("campaign_run_id")
+                                  if isinstance(payload, dict) else None,
+                                  attempt=attempt):
+                    self.handler(event, msg)
                 return True
             except RevokedDuringRetry:
                 raise
@@ -307,6 +352,8 @@ class ReliableConsumer:
         logger.info("consumer.start", worker_type=self.worker_type, topics=self.topics, group=self.group_id)
         try:
             while not shutdown_requested():
+                self.hb.extra.update(state="idle")
+                self.hb.extra.pop("retry_in_s", None)
                 self.hb.beat()
                 reason = self.watchdog.check()
                 if reason:
