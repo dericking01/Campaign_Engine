@@ -48,6 +48,7 @@ from app.services.settings_service import cached_flag
 from app.redis.ratelimit import RateLimiterUnavailable, acquire_blocking, stale_slots_taken
 from app.services import dispatch_service as ds
 from app.services import eligibility_service as elig
+from app.services import run_rates
 from app.workers.runtime import (
     WATCHDOG_EXIT_CODE,
     Heartbeat,
@@ -194,6 +195,7 @@ def submit_one(rec: Record, cand: elig.DispatchCandidate) -> None:
     rec.resolved = True  # claimed and about to send: must never be re-sent from this record
     result = ds.submit_claimed(claim, text_body=cmd.get("text"), sender_id=cmd.get("sender_id") or "")
     metrics.incr(f"dispatch:{CHANNEL}:gateway_requests", rate=True)
+    run_rates.record(cand.campaign_run_id, CHANNEL)
     _record_outcome_with_retry(claim, cand, result)
 
 

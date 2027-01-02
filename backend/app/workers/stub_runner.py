@@ -45,6 +45,9 @@ _REAL_WORKER_ENTRYPOINTS = {
     "dispatch-ivr": "app.workers.dispatch_worker",
     "dispatch-doctor": "app.workers.dispatch_worker",
     "retry-scheduler": "app.workers.retry_scheduler_worker",
+    # Releases running runs' dispatch commands in small fair windows - see
+    # app.services.dispatch_feed.
+    "dispatch-feeder": "app.workers.dispatch_feeder_worker",
     # Detects run completion (RUNNING -> COMPLETED) and triggers the
     # analytics rollup - see app.workers.message_events_worker.
     "message-events": "app.workers.message_events_worker",

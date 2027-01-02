@@ -274,6 +274,9 @@ services:
   worker-scheduler:
     <<: *worker-defaults
     environment: { WORKER_TYPE: scheduler }
+  worker-dispatch-feeder:
+    <<: *worker-defaults
+    environment: { WORKER_TYPE: dispatch-feeder }
 
 networks:
   stg-internal:

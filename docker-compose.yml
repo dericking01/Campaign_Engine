@@ -234,6 +234,11 @@ services:
     environment:
       WORKER_TYPE: scheduler
 
+  worker-dispatch-feeder:
+    <<: *worker-defaults
+    environment:
+      WORKER_TYPE: dispatch-feeder
+
 networks:
   campaign-net:
     driver: bridge
