@@ -283,6 +283,9 @@ def generate_audience(db: Session, campaign_run_id: int) -> None:
         # (an earlier zone's reservations or a bulk delete can make them stale).
         table_stats.refresh_if_stale(db)
         z_started = time.monotonic()
+        # Tags this zone's transaction for the run monitor (reset at commit).
+        db.execute(text("SELECT set_config('application_name', :n, true)"),
+                   {"n": run_progress.APP_NAME.format(campaign_run_id)})
         run_progress.step(campaign_run_id, "breakdown", zone=label, quota=quota)
         result = rotate_zone(
             db,

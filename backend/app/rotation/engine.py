@@ -47,6 +47,10 @@ from app.services import frequency_service as freq
 logger = get_logger(component="rotation_engine")
 
 CONSUMING_STATES = ("RESERVED", "CONTACTED", "AMBIGUOUS", "FAILED")
+# Per statement of a zone's selection. The largest zone so far (1.5M of
+# 3.6M) took under 3 minutes in total; a statement past this is on a bad
+# plan, and failing lets the audience worker retry it with a fresh one.
+STATEMENT_TIMEOUT = "10min"
 
 
 @dataclass
@@ -198,21 +202,39 @@ def _select_into(db: Session, *, campaign_run_id: int, base_id: int, base_versio
                  segment: str | None = None) -> int:
     if quota <= 0:
         return 0
-    return db.execute(
+    # Two steps, not one INSERT ... WITH cand AS (SELECT ...): a statement
+    # that writes cannot run in parallel, and the planner expects the
+    # classified selection to return a few thousand rows, so the single
+    # statement could run on a plan that reserved ~130 customers a second
+    # (run 13, 2027-01-02: 20 minutes for 671k; the same selection alone
+    # takes 14 s). The selection into a temporary table is a plain, parallel
+    # query; the reservation then reads a small, analysed table.
+    # A statement that still goes wrong fails after STATEMENT_TIMEOUT and the
+    # audience worker retries the zone (nothing of it was committed).
+    db.execute(text(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'"))
+    db.execute(text("DROP TABLE IF EXISTS pg_temp.zone_candidates"))
+    db.execute(
         text(f"""
-            WITH cand AS (
-                SELECT x.customer_msisdn FROM (
+            CREATE TEMP TABLE zone_candidates ON COMMIT DROP AS
+            SELECT x.customer_msisdn FROM (
 {_classified_sql(policy, segment)}
-                ) x
-                WHERE x.c = 0
-                  AND NOT EXISTS (SELECT 1 FROM campaign.audience_members am
-                                  WHERE am.campaign_run_id = :run_id AND am.customer_msisdn = x.customer_msisdn)
-                ORDER BY x.customer_msisdn
-                LIMIT :quota
-            ), reserved AS (
+            ) x
+            WHERE x.c = 0
+              AND NOT EXISTS (SELECT 1 FROM campaign.audience_members am
+                              WHERE am.campaign_run_id = :run_id AND am.customer_msisdn = x.customer_msisdn)
+            ORDER BY x.customer_msisdn
+            LIMIT :quota
+        """),
+        {"run_id": campaign_run_id, "base_id": base_id, "bv": base_version_id, "zone": zone, "cycle": cycle,
+         "quota": quota, "excluded": excluded, "category": category, **({"segment": segment} if segment else {})},
+    )
+    db.execute(text("ANALYZE zone_candidates"))
+    return db.execute(
+        text("""
+            WITH reserved AS (
                 INSERT INTO campaign.rotation_members
                     (base_id, customer_msisdn, zone, cycle_number, state, campaign_run_id, updated_at)
-                SELECT :base_id, customer_msisdn, :zone, :cycle, 'RESERVED', :run_id, now() FROM cand
+                SELECT :base_id, customer_msisdn, :zone, :cycle, 'RESERVED', :run_id, now() FROM zone_candidates
                 ON CONFLICT (base_id, customer_msisdn) DO UPDATE
                 SET zone = EXCLUDED.zone, cycle_number = EXCLUDED.cycle_number, state = 'RESERVED',
                     campaign_run_id = EXCLUDED.campaign_run_id, updated_at = now()
@@ -224,8 +246,7 @@ def _select_into(db: Session, *, campaign_run_id: int, base_id: int, base_versio
             SELECT :run_id, customer_msisdn, :zone, :base_id, true, :cycle FROM reserved
             ON CONFLICT (campaign_run_id, customer_msisdn) DO NOTHING
         """),
-        {"run_id": campaign_run_id, "base_id": base_id, "bv": base_version_id, "zone": zone, "cycle": cycle,
-         "quota": quota, "excluded": excluded, "category": category, **({"segment": segment} if segment else {})},
+        {"run_id": campaign_run_id, "base_id": base_id, "zone": zone, "cycle": cycle},
     ).rowcount
 
 
@@ -248,6 +269,14 @@ def rotate_zone(
     category = cooldown_category or DEFAULT_COOLDOWN_CATEGORY
     _lock_base(db, base_id)
     cycle = _current_cycle(db, base_id, zone)
+    if zone_already_processed(db, campaign_run_id, zone, base_id):
+        # Another audience worker (redelivery after a rebalance) filled this
+        # zone while we waited for the base lock: never select it twice.
+        n = db.execute(text("SELECT count(*) FROM campaign.audience_members WHERE campaign_run_id = :r "
+                            "AND zone = :z AND base_id = :b"),
+                       {"r": campaign_run_id, "z": zone, "b": base_id}).scalar_one()
+        logger.warning("rotation.zone_already_filled", campaign_run_id=campaign_run_id, zone=zone, base_id=base_id)
+        return ZoneRotationResult(zone=zone, quota=quota, selected=int(n), cycle_number=cycle, rolled_over=False)
     rules = dict(policy=subscriber_policy, segment=lifecycle_segment)
     breakdown = zone_breakdown(db, base_id=base_id, base_version_id=base_version_id, zone=zone, cycle=cycle,
                                excluded=excluded, category=category, **rules)

@@ -97,6 +97,8 @@ def end(run_id: int, key: str, **detail) -> None:
 _QUERY_STEPS = (
     ("SELECT count(*) AS base_members", "breakdown"),
     ("WITH cand AS", "select"),
+    ("CREATE TEMP TABLE zone_candidates", "select"),
+    ("WITH reserved AS", "select"),
     ("INSERT INTO campaign.audience_snapshots", "snapshot"),
     ("INSERT INTO campaign.messages", "materialize"),
     ("UPDATE campaign.messages m", "eligibility"),
@@ -105,18 +107,24 @@ _QUERY_STEPS = (
 )
 
 
-def _active_run_query(db) -> dict | None:
-    """The longest-running audience or queueing statement in the database
-    right now, if any (only one audience and one scheduler worker run them)."""
+APP_NAME = "campaign-run:{}"  # application_name of a run's audience zone transactions
+
+
+def _active_run_query(db, run_id: int) -> dict | None:
+    """The longest-running audience or queueing statement of this run in the
+    database right now, if any. Zone transactions carry the run in
+    application_name (several audience workers may prepare runs at once);
+    untagged statements (the single scheduler worker) still count."""
     rows = db.execute(text("""
         SELECT ltrim(query, E' \n\t') AS q, EXTRACT(EPOCH FROM now() - query_start) AS secs, wait_event_type
         FROM pg_stat_activity
         WHERE state = 'active' AND pid <> pg_backend_pid() AND datname = current_database()
+          AND (application_name = :app OR application_name NOT LIKE 'campaign-run:%')
           AND (query LIKE '%campaign.base_members%' OR query LIKE '%campaign.rotation_members%'
                OR query LIKE '%campaign.audience_snapshots%' OR query LIKE '%campaign.messages%'
                OR query LIKE '%campaign.contact_subscriptions%')
         ORDER BY query_start
-    """)).all()
+    """), {"app": APP_NAME.format(run_id)}).all()
     for r in rows:
         for prefix, key in _QUERY_STEPS:
             if r.q.startswith(prefix):
@@ -171,7 +179,7 @@ def read(db, run_id: int) -> dict | None:
     total_msgs = sum(counts.values())
     sent_or_done = sum(v for k, v in counts.items() if k not in ("CREATED", "QUEUED", "SUBMITTING", "RETRYING"))
 
-    live = _active_run_query(db) if status in ("AUDIENCE_GENERATING", "READY", "SCHEDULED") else None
+    live = _active_run_query(db, run_id) if status in ("AUDIENCE_GENERATING", "READY", "SCHEDULED") else None
     steps = []
     for key, label in STEPS:
         rec = recorded.get(key) or {}
