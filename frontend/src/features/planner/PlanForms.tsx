@@ -6,7 +6,7 @@ import { api } from "@/services/api";
 import type { CampaignPlan, CampaignSummary, PlanEntry, PlanEntryPayload, PlanPayload, PlanRecurrence } from "@/types";
 import { errorMessage } from "@/lib/hooks";
 import { todayEAT } from "@/lib/format";
-import { Alert, Button, Dialog, Input, Select, Segmented, Textarea, useToast } from "@/components/ui";
+import { Alert, Button, Dialog, Input, Select, Segmented, Textarea, TimeInput24, useToast } from "@/components/ui";
 import { HOURS_CLOSE, HOURS_OPEN, RECURRENCE_LABEL, WEEKDAYS_LONG, windowError } from "./utils";
 
 /** Toast for a failed mutation; 409 conflicts get their own heading. */
@@ -337,21 +337,19 @@ export function EntryFormDialog({
               onChange={(e) => setForm({ ...form, date: e.target.value || null })}
             />
           )}
-          <Input
+          <TimeInput24
             label="Window start"
-            type="time"
             min={HOURS_OPEN}
             max={HOURS_CLOSE}
             value={form.window_start}
-            onChange={(e) => setForm({ ...form, window_start: e.target.value })}
+            onChange={(v) => setForm({ ...form, window_start: v })}
           />
-          <Input
+          <TimeInput24
             label="Window end"
-            type="time"
             min={HOURS_OPEN}
             max={HOURS_CLOSE}
             value={form.window_end}
-            onChange={(e) => setForm({ ...form, window_end: e.target.value })}
+            onChange={(v) => setForm({ ...form, window_end: v })}
           />
         </div>
         <div className={`flex items-start gap-2 rounded-xl border px-3.5 py-2.5 text-[12.5px] ${winErr ? "border-danger/30 bg-danger-soft text-danger-ink" : "border-line bg-surface-subtle text-ink-muted"}`} role={winErr ? "alert" : undefined}>

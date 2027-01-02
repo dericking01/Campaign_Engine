@@ -29,3 +29,4 @@ export { Progress, Kbd } from "./Progress";
 export { DateRangePicker, rangeForDays } from "./DateRangePicker";
 export type { DateRange } from "./DateRangePicker";
 export { Portal } from "./Overlay";
+export { TimeInput24 } from "./TimeInput24";

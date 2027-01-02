@@ -6,7 +6,7 @@ import { api } from "@/services/api";
 import { errorMessage } from "@/lib/hooks";
 import { fmtDate, fmtDateTime, todayEAT } from "@/lib/format";
 import type { CampaignDetail, ScheduleConfig } from "@/types";
-import { Alert, Badge, Button, Checkbox, DataTable, Input, Section, Segmented, useConfirm, useToast } from "@/components/ui";
+import { Alert, Badge, Button, Checkbox, DataTable, Input, Section, Segmented, TimeInput24, useConfirm, useToast } from "@/components/ui";
 
 const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 export const HOURS_OPEN = "08:00";
@@ -135,25 +135,23 @@ export function ScheduleEditor({ c, canConfigure, onChanged }: { c: CampaignDeta
             />
           </>
         )}
-        <Input
+        <TimeInput24
           size="sm"
           label="Window start"
-          type="time"
           min={HOURS_OPEN}
           max={HOURS_CLOSE}
           disabled={!editable}
           value={sched.window_start}
-          onChange={(e) => setSched({ ...sched, window_start: e.target.value })}
+          onChange={(v) => setSched({ ...sched, window_start: v })}
         />
-        <Input
+        <TimeInput24
           size="sm"
           label="Window end"
-          type="time"
           min={HOURS_OPEN}
           max={HOURS_CLOSE}
           disabled={!editable}
           value={sched.window_end}
-          onChange={(e) => setSched({ ...sched, window_end: e.target.value })}
+          onChange={(v) => setSched({ ...sched, window_end: v })}
         />
         <Input
           size="sm"
