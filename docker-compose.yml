@@ -244,6 +244,11 @@ services:
     <<: *worker-defaults
     environment:
       WORKER_TYPE: dispatch-feeder
+    # One feeds (PostgreSQL advisory lock), the other waits as a standby and
+    # takes over within about 5 s: without a feeder, sending stops once the
+    # released windows drain (~10 s).
+    deploy:
+      replicas: 2
 
 networks:
   campaign-net:

@@ -279,6 +279,7 @@ services:
   worker-dispatch-feeder:
     <<: *worker-defaults
     environment: { WORKER_TYPE: dispatch-feeder }
+    scale: 2
 
 networks:
   stg-internal:
