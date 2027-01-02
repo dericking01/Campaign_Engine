@@ -170,6 +170,11 @@ services:
     <<: *worker-defaults
     environment:
       WORKER_TYPE: audience
+    # Runs prepare concurrently (campaign.audience.events has 6 partitions,
+    # keyed by run). Same-base zones still serialise on the per-base advisory
+    # lock, and a zone filled by another replica is never selected twice.
+    deploy:
+      replicas: 3
 
   worker-rotation:
     <<: *worker-defaults
